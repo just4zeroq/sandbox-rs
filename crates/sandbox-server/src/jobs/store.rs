@@ -1,4 +1,9 @@
-//! SQLite hosted-job repository sharing the organization authority database.
+//! Hosted-job repository rules shared by SQLite and PostgreSQL.
+//!
+//! `HostedJobTransitions` carries the reference's `HostedJobRepositoryBase`:
+//! every transition is written once against `get` and a fenced `update`. The
+//! SQLite repository below adds the row shape and the SQL; the PostgreSQL one
+//! in `store_postgres` does the same with its own statements.
 //!
 //! The caller supplies a stable, server-secret HMAC function. No file paths,
 //! credentials, commands, or environment values are retained here. Dispatch
@@ -151,6 +156,25 @@ fn python_json_string(text: &str) -> String {
 
 pub type DigestFn = Arc<dyn Fn(&[u8]) -> String + Send + Sync>;
 
+/// The base class's keyed digest, used by both repositories.
+pub(crate) fn digest_value(
+    hmac: &DigestFn,
+    domain: &str,
+    value: &Value,
+) -> Result<String, ControlPlaneError> {
+    let payload = serde_json::json!(["hosted-jobs-v1", domain, value]);
+    let text = canonical(&payload);
+    let digest = hmac(text.as_bytes());
+    if !Regex::new(r"^[a-f0-9]{64}$").unwrap().is_match(&digest) {
+        return Err(ControlPlaneError::new(
+            500,
+            "invalid_digest",
+            "HMAC function must return a SHA-256 hex digest",
+        ));
+    }
+    Ok(digest)
+}
+
 /// The keyed SHA-256 function every repository on a database shares.
 pub fn hosted_job_hmac(secret: &[u8]) -> DigestFn {
     let secret = secret.to_vec();
@@ -161,7 +185,12 @@ pub fn hosted_job_hmac(secret: &[u8]) -> DigestFn {
     })
 }
 
-enum SqlValue {
+/// One column change on a hosted-job row, bound by the backend.
+///
+/// The reference's `_update` takes a plain `dict`; the same three JSON-shaped
+/// value classes cover every mutable column, so a backend can bind them
+/// without inspecting the record.
+pub(crate) enum JobValue {
     Int(Option<i64>),
     Real(Option<f64>),
     Text(Option<String>),
@@ -246,55 +275,6 @@ impl SQLiteJobRepository {
             created_at: row.get("created_at"),
         })
     }
-
-    /// Every mutable write fences version, lease, UID and full binding.
-    async fn update(
-        &self,
-        record: &HostedJob,
-        changes: Vec<(&'static str, SqlValue)>,
-    ) -> Result<bool, ControlPlaneError> {
-        for (key, _) in &changes {
-            if !COLUMN_NAME.is_match(key) {
-                return Err(ControlPlaneError::new(
-                    500,
-                    "invalid_column",
-                    format!("not a hosted_jobs column name: {key:?}"),
-                ));
-            }
-        }
-        let assignments = changes
-            .iter()
-            .map(|(key, _)| format!("{key}=?"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "UPDATE hosted_jobs SET {assignments}, version=version+1 \
-             WHERE id=? AND organization_id=? AND version=? AND uid IS ? \
-             AND lease_token IS ? AND binding_json=? AND resource_name=? \
-             AND phase=? AND phase != 'terminal'"
-        );
-        let mut query = sqlx::query(&sql);
-        for (_, value) in &changes {
-            query = match value {
-                SqlValue::Int(v) => query.bind(*v),
-                SqlValue::Real(v) => query.bind(*v),
-                SqlValue::Text(v) => query.bind(v.clone()),
-            };
-        }
-        query = query
-            .bind(&record.id)
-            .bind(&record.organization_id)
-            .bind(record.version)
-            .bind(record.uid.clone())
-            .bind(record.lease_token.clone())
-            .bind(canonical(&Value::Object(
-                record.binding.to_dict().into_iter().collect(),
-            )))
-            .bind(&record.resource_name)
-            .bind(record.phase.as_str());
-        let result = query.execute(&self.pool).await.map_err(db_error)?;
-        Ok(result.rows_affected() == 1)
-    }
 }
 
 fn db_error(error: sqlx::Error) -> ControlPlaneError {
@@ -312,17 +292,7 @@ fn not_found() -> ControlPlaneError {
 #[async_trait]
 impl JobRepository for SQLiteJobRepository {
     fn digest(&self, domain: &str, value: &Value) -> Result<String, ControlPlaneError> {
-        let payload = serde_json::json!(["hosted-jobs-v1", domain, value]);
-        let text = canonical(&payload);
-        let digest = (self.hmac)(text.as_bytes());
-        if !Regex::new(r"^[a-f0-9]{64}$").unwrap().is_match(&digest) {
-            return Err(ControlPlaneError::new(
-                500,
-                "invalid_digest",
-                "HMAC function must return a SHA-256 hex digest",
-            ));
-        }
-        Ok(digest)
+        digest_value(&self.hmac, domain, value)
     }
 
     async fn get(
@@ -499,24 +469,182 @@ impl JobRepository for SQLiteJobRepository {
         placement: Option<&JobPlacement>,
         deadline: Option<f64>,
     ) -> Result<bool, ControlPlaneError> {
+        HostedJobTransitions::start_dispatch(self, record, now, duration, placement, deadline).await
+    }
+
+    async fn request_cancel(
+        &self,
+        organization_id: &str,
+        job_id: &str,
+    ) -> Result<HostedJob, ControlPlaneError> {
+        HostedJobTransitions::request_cancel(self, organization_id, job_id).await
+    }
+
+    async fn claim_observation(
+        &self,
+        record: &HostedJob,
+        now: f64,
+        duration: f64,
+    ) -> Result<Option<HostedJob>, ControlPlaneError> {
+        HostedJobTransitions::claim_observation(self, record, now, duration).await
+    }
+
+    async fn dispatch_unconfirmed(
+        &self,
+        organization_id: &str,
+        job_id: &str,
+    ) -> Result<(), ControlPlaneError> {
+        HostedJobTransitions::dispatch_unconfirmed(self, organization_id, job_id).await
+    }
+
+    async fn complete_observation(
+        &self,
+        record: &HostedJob,
+        now: f64,
+        uid: Option<&str>,
+        state: Option<&str>,
+        result: Option<&Value>,
+        confidence: ObservationConfidence,
+        error_code: Option<&str>,
+    ) -> Result<bool, ControlPlaneError> {
+        HostedJobTransitions::complete_observation(
+            self, record, now, uid, state, result, confidence, error_code,
+        )
+        .await
+    }
+
+    async fn release_observation(&self, record: &HostedJob) -> Result<bool, ControlPlaneError> {
+        HostedJobTransitions::release_observation(self, record).await
+    }
+
+    async fn claim_stale(
+        &self,
+        now: f64,
+        stale_before: f64,
+        duration: f64,
+    ) -> Result<Option<HostedJob>, ControlPlaneError> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let row = sqlx::query(STALE_JOB)
+            .bind(now)
+            .bind(stale_before)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: String = row.get("id");
+        sqlx::query(
+            "UPDATE hosted_jobs SET lease_token=?, lease_until=?, checked_at=?, version=version+1 WHERE id=?",
+        )
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(now + duration)
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let claimed = sqlx::query("SELECT * FROM hosted_jobs WHERE id=?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let record = Self::decode(&claimed)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Some(record))
+    }
+}
+
+/// The reference's `HostedJobRepositoryBase`: one transition set for both
+/// backends, written only against `get` and the fenced `update` primitive.
+#[async_trait]
+impl HostedJobTransitions for SQLiteJobRepository {
+    async fn update(
+        &self,
+        record: &HostedJob,
+        changes: Vec<(&'static str, JobValue)>,
+    ) -> Result<bool, ControlPlaneError> {
+        for (key, _) in &changes {
+            if !COLUMN_NAME.is_match(key) {
+                return Err(ControlPlaneError::new(
+                    500,
+                    "invalid_column",
+                    format!("not a hosted_jobs column name: {key:?}"),
+                ));
+            }
+        }
+        let assignments = changes
+            .iter()
+            .map(|(key, _)| format!("{key}=?"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE hosted_jobs SET {assignments}, version=version+1 \
+             WHERE id=? AND organization_id=? AND version=? AND uid IS ? \
+             AND lease_token IS ? AND binding_json=? AND resource_name=? \
+             AND phase=? AND phase != 'terminal'"
+        );
+        let mut query = sqlx::query(&sql);
+        for (_, value) in &changes {
+            query = match value {
+                JobValue::Int(v) => query.bind(*v),
+                JobValue::Real(v) => query.bind(*v),
+                JobValue::Text(v) => query.bind(v.clone()),
+            };
+        }
+        query = query
+            .bind(&record.id)
+            .bind(&record.organization_id)
+            .bind(record.version)
+            .bind(record.uid.clone())
+            .bind(record.lease_token.clone())
+            .bind(canonical(&Value::Object(
+                record.binding.to_dict().into_iter().collect(),
+            )))
+            .bind(&record.resource_name)
+            .bind(record.phase.as_str());
+        let result = query.execute(&self.pool).await.map_err(db_error)?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
+#[async_trait]
+pub(crate) trait HostedJobTransitions: JobRepository {
+    /// Apply `changes` only while the stored row still matches `record`.
+    /// Apply `changes` only while the stored row still matches `record`.
+    async fn update(
+        &self,
+        record: &HostedJob,
+        changes: Vec<(&'static str, JobValue)>,
+    ) -> Result<bool, ControlPlaneError>;
+
+    async fn start_dispatch(
+        &self,
+        record: &HostedJob,
+        now: f64,
+        duration: f64,
+        placement: Option<&JobPlacement>,
+        deadline: Option<f64>,
+    ) -> Result<bool, ControlPlaneError> {
         if record.phase != JobPhase::Reserved || record.cancel_requested {
             return Ok(false);
         }
         let mut changes = vec![
             (
                 "phase",
-                SqlValue::Text(Some(JobPhase::Submitting.as_str().into())),
+                JobValue::Text(Some(JobPhase::Submitting.as_str().into())),
             ),
-            ("submit_deadline", SqlValue::Real(Some(now + duration))),
-            ("deadline", SqlValue::Real(deadline)),
-            ("checked_at", SqlValue::Real(Some(now))),
+            ("submit_deadline", JobValue::Real(Some(now + duration))),
+            ("deadline", JobValue::Real(deadline)),
+            ("checked_at", JobValue::Real(Some(now))),
         ];
         if let Some(placement) = placement {
             changes.push((
                 "resource_name",
-                SqlValue::Text(Some(placement.resource_name.clone())),
+                JobValue::Text(Some(placement.resource_name.clone())),
             ));
-            changes.push(("region", SqlValue::Text(Some(placement.region.clone()))));
+            changes.push(("region", JobValue::Text(Some(placement.region.clone()))));
         }
         self.update(record, changes).await
     }
@@ -531,20 +659,20 @@ impl JobRepository for SQLiteJobRepository {
             if record.cancel_requested || record.phase == JobPhase::Terminal {
                 return Ok(record);
             }
-            let mut changes = vec![("cancel_requested", SqlValue::Int(Some(1)))];
+            let mut changes = vec![("cancel_requested", JobValue::Int(Some(1)))];
             if record.phase == JobPhase::Reserved {
                 changes.push((
                     "phase",
-                    SqlValue::Text(Some(JobPhase::Terminal.as_str().into())),
+                    JobValue::Text(Some(JobPhase::Terminal.as_str().into())),
                 ));
-                changes.push(("state", SqlValue::Text(Some("cancelled".into()))));
+                changes.push(("state", JobValue::Text(Some("cancelled".into()))));
                 changes.push((
                     "confidence",
-                    SqlValue::Text(Some(ObservationConfidence::Verified.as_str().into())),
+                    JobValue::Text(Some(ObservationConfidence::Verified.as_str().into())),
                 ));
                 changes.push((
                     "terminal_result",
-                    SqlValue::Text(Some(canonical(&serde_json::json!({
+                    JobValue::Text(Some(canonical(&serde_json::json!({
                         "state": "cancelled",
                         "exit_code": Value::Null,
                         "reason": "cancelled_before_dispatch",
@@ -574,9 +702,9 @@ impl JobRepository for SQLiteJobRepository {
             .update(
                 record,
                 vec![
-                    ("lease_token", SqlValue::Text(Some(token.clone()))),
-                    ("lease_until", SqlValue::Real(Some(now + duration))),
-                    ("checked_at", SqlValue::Real(Some(now))),
+                    ("lease_token", JobValue::Text(Some(token.clone()))),
+                    ("lease_until", JobValue::Real(Some(now + duration))),
+                    ("checked_at", JobValue::Real(Some(now))),
                 ],
             )
             .await?;
@@ -607,17 +735,17 @@ impl JobRepository for SQLiteJobRepository {
                     vec![
                         (
                             "phase",
-                            SqlValue::Text(Some(JobPhase::Uncertain.as_str().into())),
+                            JobValue::Text(Some(JobPhase::Uncertain.as_str().into())),
                         ),
                         (
                             "confidence",
-                            SqlValue::Text(Some(
+                            JobValue::Text(Some(
                                 ObservationConfidence::Unavailable.as_str().into(),
                             )),
                         ),
                         (
                             "error_code",
-                            SqlValue::Text(Some("submit_unconfirmed".into())),
+                            JobValue::Text(Some("submit_unconfirmed".into())),
                         ),
                     ],
                 )
@@ -682,23 +810,23 @@ impl JobRepository for SQLiteJobRepository {
         self.update(
             record,
             vec![
-                ("phase", SqlValue::Text(Some(phase.as_str().into()))),
+                ("phase", JobValue::Text(Some(phase.as_str().into()))),
                 (
                     "uid",
-                    SqlValue::Text(uid.map(String::from).or_else(|| record.uid.clone())),
+                    JobValue::Text(uid.map(String::from).or_else(|| record.uid.clone())),
                 ),
                 (
                     "state",
-                    SqlValue::Text(state.map(String::from).or_else(|| record.state.clone())),
+                    JobValue::Text(state.map(String::from).or_else(|| record.state.clone())),
                 ),
-                ("terminal_result", SqlValue::Text(result.map(canonical))),
+                ("terminal_result", JobValue::Text(result.map(canonical))),
                 (
                     "confidence",
-                    SqlValue::Text(Some(confidence_value.as_str().into())),
+                    JobValue::Text(Some(confidence_value.as_str().into())),
                 ),
-                ("error_code", SqlValue::Text(error_value)),
-                ("lease_token", SqlValue::Text(None)),
-                ("lease_until", SqlValue::Real(None)),
+                ("error_code", JobValue::Text(error_value)),
+                ("lease_token", JobValue::Text(None)),
+                ("lease_until", JobValue::Real(None)),
             ],
         )
         .await
@@ -708,49 +836,11 @@ impl JobRepository for SQLiteJobRepository {
         self.update(
             record,
             vec![
-                ("lease_token", SqlValue::Text(None)),
-                ("lease_until", SqlValue::Real(None)),
+                ("lease_token", JobValue::Text(None)),
+                ("lease_until", JobValue::Real(None)),
             ],
         )
         .await
-    }
-
-    async fn claim_stale(
-        &self,
-        now: f64,
-        stale_before: f64,
-        duration: f64,
-    ) -> Result<Option<HostedJob>, ControlPlaneError> {
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let row = sqlx::query(STALE_JOB)
-            .bind(now)
-            .bind(stale_before)
-            .bind(now)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let id: String = row.get("id");
-        sqlx::query(
-            "UPDATE hosted_jobs SET lease_token=?, lease_until=?, checked_at=?, version=version+1 WHERE id=?",
-        )
-        .bind(Uuid::new_v4().simple().to_string())
-        .bind(now + duration)
-        .bind(now)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        let claimed = sqlx::query("SELECT * FROM hosted_jobs WHERE id=?")
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        let record = Self::decode(&claimed)?;
-        tx.commit().await.map_err(db_error)?;
-        Ok(Some(record))
     }
 }
 

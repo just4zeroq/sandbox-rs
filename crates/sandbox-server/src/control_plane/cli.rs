@@ -284,25 +284,32 @@ async fn serve_postgres(configuration: ServerConfiguration, url: String) -> anyh
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?,
     );
-    if std::env::var("SANDBOX_JOB_HMAC_SECRET").is_ok() {
-        anyhow::bail!(
-            "SANDBOX_JOB_HMAC_SECRET needs the PostgreSQL hosted-job repository, which this build does not provide"
-        );
-    }
     let authority: Arc<dyn AuthorityStore> = Arc::clone(&store) as Arc<dyn AuthorityStore>;
-    let lease = PostgresLeaseCoordinator::new(pool)
+    let lease = PostgresLeaseCoordinator::new(pool.clone())
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let mut options = control_plane_options(&configuration);
     options.lease_coordinator = Some(Arc::new(lease) as Arc<dyn LeaseCoordinator>);
     let sandbox_store: Arc<dyn SandboxStore> = Arc::clone(&store) as Arc<dyn SandboxStore>;
-    let service = ControlPlaneService::new(sandbox_store, authority, options)
+    let service = ControlPlaneService::new(sandbox_store, Arc::clone(&authority), options)
         .await
         .map_err(|error| anyhow::anyhow!(error.message))?;
     service.start_supervision().await;
 
-    let app = create_app(Arc::clone(&service), api_options(&configuration))
-        .layer(tower_http::trace::TraceLayer::new_for_http());
+    let mut app = create_app(Arc::clone(&service), api_options(&configuration));
+    // Both APIs share the same pool, so the same organizations, API keys and
+    // audit rows serve the jobs routes as serve the sandbox routes.
+    if let Some(secret) = job_hmac_secret()? {
+        use crate::jobs::{PostgresHostedJobRepository, hosted_job_hmac};
+
+        let repository: Arc<dyn crate::jobs::JobRepository> = Arc::new(
+            PostgresHostedJobRepository::new(pool.clone(), hosted_job_hmac(&secret))
+                .await
+                .map_err(|error| anyhow::anyhow!(error.message))?,
+        );
+        app = app.merge(jobs_router(repository, Arc::clone(&authority), secret)?);
+    }
+    let app = app.layer(tower_http::trace::TraceLayer::new_for_http());
     let address = format!("{}:{}", configuration.host, configuration.port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("sandbox-server listening on http://{address}");
@@ -319,21 +326,37 @@ async fn build_jobs_router(
     store: &ControlPlaneStore,
     authority: Arc<dyn AuthorityStore>,
 ) -> anyhow::Result<Option<axum::Router>> {
-    use crate::jobs::{
-        HostedJobConfiguration, JobRepository, SQLiteJobRepository, create_app as jobs_app,
-        hosted_job_hmac,
-    };
+    use crate::jobs::{SQLiteJobRepository, hosted_job_hmac};
 
+    let Some(hmac_secret) = job_hmac_secret()? else {
+        return Ok(None);
+    };
+    let repository: Arc<dyn crate::jobs::JobRepository> = Arc::new(
+        SQLiteJobRepository::new(store.pool().clone(), hosted_job_hmac(&hmac_secret)).await?,
+    );
+    Ok(Some(jobs_router(repository, authority, hmac_secret)?))
+}
+
+/// The hosted-job routes are enabled only by a signing secret.
+fn job_hmac_secret() -> anyhow::Result<Option<Vec<u8>>> {
     let Ok(secret) = std::env::var("SANDBOX_JOB_HMAC_SECRET") else {
         return Ok(None);
     };
-    let hmac_secret = secret.into_bytes();
-    if hmac_secret.len() < 32 {
+    let secret = secret.into_bytes();
+    if secret.len() < 32 {
         anyhow::bail!("SANDBOX_JOB_HMAC_SECRET must be at least 32 bytes");
     }
-    let repository: Arc<dyn JobRepository> = Arc::new(
-        SQLiteJobRepository::new(store.pool().clone(), hosted_job_hmac(&hmac_secret)).await?,
-    );
+    Ok(Some(secret))
+}
+
+/// Compose the jobs API on whichever repository the deployment chose.
+fn jobs_router(
+    repository: Arc<dyn crate::jobs::JobRepository>,
+    authority: Arc<dyn AuthorityStore>,
+    hmac_secret: Vec<u8>,
+) -> anyhow::Result<axum::Router> {
+    use crate::jobs::{HostedJobConfiguration, create_app as jobs_app};
+
     let configuration = HostedJobConfiguration {
         bindings: Vec::new(),
         submit_bindings: BTreeMap::new(),
@@ -344,7 +367,7 @@ async fn build_jobs_router(
     };
     let (router, _service) = jobs_app(authority, repository, configuration)
         .map_err(|message| anyhow::anyhow!(message))?;
-    Ok(Some(router))
+    Ok(router)
 }
 
 /// Read the environment and serve, exiting with the reference message.
