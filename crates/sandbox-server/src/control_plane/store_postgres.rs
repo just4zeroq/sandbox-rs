@@ -1,7 +1,9 @@
 //! PostgreSQL stores shared by several service instances.
 //!
 //! `PostgresAuthorityStore` holds organizations, API keys, and audit records:
-//! the part of the control-plane store the hosted-job path needs. Key digests
+//! the part of the control-plane store the hosted-job path needs.
+//! `PostgresAttachmentRepository` holds the runtime descriptors and binding
+//! versions, on the same database as the sandboxes they describe. Key digests
 //! and request fingerprints use the same keyed scheme as the SQLite store, so
 //! a deployment keeps its pepper when it changes databases.
 //!
@@ -10,14 +12,16 @@
 //! ordering is what makes those comparisons correct whatever the database's
 //! locale.
 
-// The sandbox-record and attachment halves are the next ports; until the
-// PostgreSQL application entry point exists nothing here is reachable from the
-// binary. Remove this once `create_postgres_app` is wired up.
+// The sandbox-record half is the next port; until the PostgreSQL application
+// entry point exists nothing here is reachable from the binary. Remove this
+// once `create_postgres_app` is wired up.
 #![allow(dead_code)]
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgRow};
 
@@ -25,6 +29,11 @@ use crate::authority::crypto::api_key_digest;
 use crate::authority::interfaces::{AuthorityStore, SeedableAuthorityStore};
 use crate::authority::models::{AuditEvent, IssuedAPIKey, Organization, Principal, Scope};
 use crate::common::postgres::{ConnectionSource, Migration, PostgresError, apply_migrations};
+use crate::control_plane::attachments::{
+    AttachmentDescriptor, AttachmentError, AttachmentRecord, SandboxAuthority, StoredBinding,
+};
+use crate::control_plane::connections::{Connection, OwnedConnection};
+use crate::control_plane::interfaces::AttachmentStorage;
 use crate::control_plane::store::{authentication, canonical, invalid, new_id, not_found, now};
 
 const AUTHORITY_JOURNAL: &str = "authority_schema_migrations";
@@ -199,7 +208,10 @@ impl PostgresAuthorityStore {
                 "at least one API-key scope is required".into(),
             ));
         }
-        let secret = format!("bsk_live_{}", crate::control_plane::store::token_urlsafe(32));
+        let secret = format!(
+            "bsk_live_{}",
+            crate::control_plane::store::token_urlsafe(32)
+        );
         let prefix: String = secret.chars().take(17).collect();
         let key_id = new_id("key");
         let created_at = Utc::now();
@@ -258,7 +270,10 @@ impl PostgresAuthorityStore {
         .bind(organization_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(|row| key_from_row(row, organization_id)).collect())
+        Ok(rows
+            .iter()
+            .map(|row| key_from_row(row, organization_id))
+            .collect())
     }
 
     pub async fn revoke_api_key(
@@ -389,7 +404,10 @@ impl AuthorityStore for PostgresAuthorityStore {
         scopes: &[Scope],
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<(IssuedAPIKey, String), crate::authority::errors::ControlPlaneError> {
-        let requested: Vec<String> = scopes.iter().map(|scope| scope.as_str().to_string()).collect();
+        let requested: Vec<String> = scopes
+            .iter()
+            .map(|scope| scope.as_str().to_string())
+            .collect();
         let expires_at_text = expires_at.map(timestamp);
         PostgresAuthorityStore::issue_api_key(
             self,
@@ -469,6 +487,508 @@ impl SeedableAuthorityStore for PostgresAuthorityStore {
         PostgresAuthorityStore::ensure_organization(self, name)
             .await
             .map_err(authority_error)
+    }
+}
+
+// -- Runtime attachments -------------------------------------------------------
+
+const ATTACHMENT_JOURNAL: &str = "attachment_schema_migrations";
+
+/// The attachment tables, as the SQLite store creates them.
+///
+/// Generations and versions are `BIGINT` here where SQLite has `INTEGER`; the
+/// difference never reaches a caller because both read back as `i64`.
+const ATTACHMENT_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: &[
+        r#"CREATE TABLE cp_runtime_attachments_v1 (
+                organization_id TEXT NOT NULL,
+                sandbox_id TEXT NOT NULL,
+                generation BIGINT NOT NULL CHECK(generation > 0),
+                version BIGINT NOT NULL CHECK(version > 0),
+                descriptor_json TEXT,
+                PRIMARY KEY (organization_id, sandbox_id)
+            )"#,
+        r#"CREATE TABLE cp_provider_bindings_v1 (
+                id TEXT PRIMARY KEY,
+                version BIGINT NOT NULL,
+                backend TEXT NOT NULL,
+                account_scope TEXT NOT NULL,
+                metadata_digest TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('active', 'revoked'))
+            )"#,
+    ],
+}];
+
+/// PostgreSQL `AttachmentStorage`, on the database that holds sandboxes.
+///
+/// The handle is a connection inside one transaction. SQLite gets its
+/// consistency from a database-wide write lock; here each read takes the lock
+/// that keeps what it read from changing until the transaction ends:
+///
+/// - [`load_authority`](Self::load_authority) share-locks the sandbox row, so
+///   no lifecycle transition (all of which lock that row) can commit in
+///   between;
+/// - [`load`](Self::load), [`publish`](Self::publish) and
+///   [`invalidate`](Self::invalidate) take a transaction-scoped advisory lock
+///   for the sandbox, which serializes them even before an attachment row
+///   exists;
+/// - [`load_binding`](Self::load_binding) share-locks the binding row against
+///   revocation and replacement.
+///
+/// Locks are always taken in that order. A deadlock, serialization failure or
+/// lock timeout is reported as a conflict, like a busy SQLite database.
+pub struct PostgresAttachmentRepository {
+    pool: PgPool,
+}
+
+impl PostgresAttachmentRepository {
+    /// Apply the attachment migrations on the caller's pool.
+    ///
+    /// The tables describe sandboxes, so the sandbox tables must already be
+    /// there; a deployment that points this at the wrong database is told so
+    /// before anything is created.
+    pub async fn connect(pool: PgPool) -> Result<Self, PostgresError> {
+        apply_migrations(
+            &pool,
+            ATTACHMENT_JOURNAL,
+            ATTACHMENT_MIGRATIONS,
+            Some("sandboxes"),
+            "Runtime attachments require the sandbox record database",
+        )
+        .await?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &ConnectionSource {
+        &self.pool
+    }
+
+    /// Open the write transaction the caller keeps.
+    pub async fn transaction(&self) -> Result<OwnedConnection, AttachmentError> {
+        let mut connection = OwnedConnection::postgres(self.pool.acquire().await.map_err(db)?);
+        connection.begin().await.map_err(db)?;
+        Ok(connection)
+    }
+
+    /// Load the authoritative sandbox row and hold it against transitions.
+    pub async fn load_authority(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+    ) -> Result<SandboxAuthority, AttachmentError> {
+        let tx = postgres(connection)?;
+        let row = sqlx::query(
+            "SELECT organization_id, id, backend, status, version, provider_resource_id
+             FROM sandboxes WHERE organization_id = $1 AND id = $2 FOR SHARE",
+        )
+        .bind(organization_id)
+        .bind(sandbox_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else {
+            return Err(AttachmentError::attachment(
+                "Sandbox is unavailable for this scope.",
+            ));
+        };
+        Ok(SandboxAuthority {
+            organization_id: row.get("organization_id"),
+            sandbox_id: row.get("id"),
+            backend: row.get("backend"),
+            status: row.get("status"),
+            version: row.get("version"),
+            provider_resource_id: row.get("provider_resource_id"),
+        })
+    }
+
+    /// Return `(version, backend, account_scope, digest, state)`.
+    pub async fn load_binding(
+        &self,
+        connection: Connection<'_>,
+        binding_id: &str,
+    ) -> Result<Option<StoredBinding>, AttachmentError> {
+        let tx = postgres(connection)?;
+        let row = sqlx::query(
+            "SELECT version, backend, account_scope, metadata_digest, state
+             FROM cp_provider_bindings_v1 WHERE id = $1 FOR SHARE",
+        )
+        .bind(binding_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|row| StoredBinding {
+            version: row.get("version"),
+            backend: row.get("backend"),
+            account_scope: row.get("account_scope"),
+            metadata_digest: row.get("metadata_digest"),
+            state: row.get("state"),
+        }))
+    }
+
+    /// Record a binding as active; never accept an older or altered one.
+    ///
+    /// One statement decides, so instances that configure the same binding at
+    /// the same time cannot replace a newer version with an older one.
+    pub async fn save_binding(
+        &self,
+        connection: Connection<'_>,
+        binding_id: &str,
+        metadata: &(i64, String, String, String),
+    ) -> Result<(), AttachmentError> {
+        let tx = postgres(connection)?;
+        let written = sqlx::query(
+            "INSERT INTO cp_provider_bindings_v1 AS b
+                 (id, version, backend, account_scope, metadata_digest, state)
+             VALUES ($1, $2, $3, $4, $5, 'active')
+             ON CONFLICT (id) DO UPDATE SET version=excluded.version,
+                 backend=excluded.backend,
+                 account_scope=excluded.account_scope,
+                 metadata_digest=excluded.metadata_digest, state='active'
+             WHERE b.version < excluded.version
+                OR (b.version = excluded.version
+                    AND b.backend = excluded.backend
+                    AND b.account_scope = excluded.account_scope
+                    AND b.metadata_digest = excluded.metadata_digest
+                    AND b.state = 'active')",
+        )
+        .bind(binding_id)
+        .bind(metadata.0)
+        .bind(&metadata.1)
+        .bind(&metadata.2)
+        .bind(&metadata.3)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if written.rows_affected() != 1 {
+            return Err(AttachmentError::attachment(
+                "Binding authority requires a newer version.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn revoke_binding(
+        &self,
+        connection: Connection<'_>,
+        binding_id: &str,
+    ) -> Result<(), AttachmentError> {
+        let tx = postgres(connection)?;
+        sqlx::query("UPDATE cp_provider_bindings_v1 SET state='revoked' WHERE id = $1")
+            .bind(binding_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub async fn load(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+    ) -> Result<AttachmentRecord, AttachmentError> {
+        let tx = postgres(connection)?;
+        lock(tx, organization_id, sandbox_id).await?;
+        let row = sqlx::query(
+            "SELECT generation, version, descriptor_json
+             FROM cp_runtime_attachments_v1
+             WHERE organization_id = $1 AND sandbox_id = $2",
+        )
+        .bind(organization_id)
+        .bind(sandbox_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else {
+            return Ok(AttachmentRecord {
+                organization_id: organization_id.to_string(),
+                sandbox_id: sandbox_id.to_string(),
+                generation: 0,
+                version: 0,
+                descriptor: None,
+            });
+        };
+        let descriptor_json: Option<String> = row.get("descriptor_json");
+        let descriptor = match descriptor_json {
+            Some(text) => Some(AttachmentDescriptor::from_json(&text)?),
+            None => None,
+        };
+        Ok(AttachmentRecord {
+            organization_id: organization_id.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            generation: row.get("generation"),
+            version: row.get("version"),
+            descriptor,
+        })
+    }
+
+    pub async fn publish(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+        descriptor: &AttachmentDescriptor,
+        expected_generation: i64,
+    ) -> Result<AttachmentRecord, AttachmentError> {
+        let tx = postgres(connection)?;
+        if expected_generation < 0 {
+            return Err(AttachmentError::conflict(
+                "Invalid expected attachment generation.",
+            ));
+        }
+        let encoded = descriptor.to_json();
+        // Round-trip validation rejects accidental non-descriptor documents.
+        AttachmentDescriptor::from_json(&encoded)?;
+        let current = self
+            .load(Connection::Postgres(&mut *tx), organization_id, sandbox_id)
+            .await?;
+        if current.generation != expected_generation {
+            return Err(AttachmentError::conflict("Attachment generation changed."));
+        }
+        if current.descriptor.as_ref() == Some(descriptor) {
+            return Ok(current);
+        }
+        let generation = current.generation + 1;
+        let version = current.version + 1;
+        write(
+            tx,
+            organization_id,
+            sandbox_id,
+            generation,
+            version,
+            Some(&encoded),
+        )
+        .await?;
+        Ok(AttachmentRecord {
+            organization_id: organization_id.to_string(),
+            sandbox_id: sandbox_id.to_string(),
+            generation,
+            version,
+            descriptor: Some(descriptor.clone()),
+        })
+    }
+
+    /// Tombstone in the lifecycle transaction, optionally generation-CAS.
+    pub async fn invalidate(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+        expected_generation: Option<i64>,
+    ) -> Result<bool, AttachmentError> {
+        let tx = postgres(connection)?;
+        if expected_generation.is_some_and(|generation| generation < 0) {
+            return Err(AttachmentError::conflict(
+                "Invalid expected attachment generation.",
+            ));
+        }
+        lock(tx, organization_id, sandbox_id).await?;
+        // Invalidation must work even if a descriptor was corrupted. Read only
+        // CAS metadata, never decode a soon-to-be-discarded document.
+        let row = sqlx::query(
+            "SELECT generation, version FROM cp_runtime_attachments_v1
+             WHERE organization_id = $1 AND sandbox_id = $2",
+        )
+        .bind(organization_id)
+        .bind(sandbox_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let (generation, version) = match row {
+            Some(row) => (
+                row.get::<i64, _>("generation"),
+                row.get::<i64, _>("version"),
+            ),
+            None => (0, 0),
+        };
+        if let Some(expected) = expected_generation
+            && generation != expected
+        {
+            return Ok(false);
+        }
+        write(
+            tx,
+            organization_id,
+            sandbox_id,
+            generation + 1,
+            version + 1,
+            None,
+        )
+        .await?;
+        Ok(true)
+    }
+}
+
+/// Write one attachment row, replacing whatever was there.
+async fn write(
+    tx: &mut PgConnection,
+    organization_id: &str,
+    sandbox_id: &str,
+    generation: i64,
+    version: i64,
+    descriptor_json: Option<&str>,
+) -> Result<(), AttachmentError> {
+    sqlx::query(
+        "INSERT INTO cp_runtime_attachments_v1
+             (organization_id, sandbox_id, generation, version, descriptor_json)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (organization_id, sandbox_id) DO UPDATE SET
+             generation=excluded.generation, version=excluded.version,
+             descriptor_json=excluded.descriptor_json",
+    )
+    .bind(organization_id)
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(version)
+    .bind(descriptor_json)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Serialize attachment reads and writes for one sandbox.
+///
+/// A row lock would not do: the first publish has no row to lock. The key is
+/// the same one the reference derives, so a Rust instance and a Python one
+/// starting against the same database exclude each other.
+async fn lock(
+    tx: &mut PgConnection,
+    organization_id: &str,
+    sandbox_id: &str,
+) -> Result<(), AttachmentError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key("attachment", organization_id, sandbox_id))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+/// The signed 64-bit advisory-lock key for `(namespace, organization, id)`.
+fn lock_key(namespace: &str, organization_id: &str, sandbox_id: &str) -> i64 {
+    let mut digest = Sha256::new();
+    digest.update(namespace.as_bytes());
+    digest.update([0]);
+    digest.update(organization_id.as_bytes());
+    digest.update([0]);
+    digest.update(sandbox_id.as_bytes());
+    let bytes = digest.finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    i64::from_be_bytes(head)
+}
+
+/// Take the PostgreSQL handle out of a borrowed transaction, or refuse it.
+fn postgres(connection: Connection<'_>) -> Result<&mut PgConnection, AttachmentError> {
+    connection.into_postgres().map_err(|error| {
+        tracing::error!("attachment repository received the wrong backend: {error}");
+        AttachmentError::attachment("Attachment storage is unavailable.")
+    })
+}
+
+/// A failed statement, reported the way the reference reports it.
+///
+/// A deadlock, a serialization failure or an unavailable lock means another
+/// transaction got in the way, exactly like a busy SQLite database, so the
+/// caller is told to retry rather than that storage is broken.
+fn db(error: sqlx::Error) -> AttachmentError {
+    if let sqlx::Error::Database(failure) = &error
+        && let Some(code) = failure.code()
+        && matches!(code.as_ref(), "40P01" | "40001" | "55P03")
+    {
+        return AttachmentError::conflict("Attachment transaction must be retried.");
+    }
+    tracing::error!("attachment repository error: {error}");
+    AttachmentError::attachment("Attachment storage is unavailable.")
+}
+
+#[async_trait]
+impl AttachmentStorage for PostgresAttachmentRepository {
+    async fn transaction(&self) -> Result<OwnedConnection, AttachmentError> {
+        PostgresAttachmentRepository::transaction(self).await
+    }
+
+    async fn load_authority(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+    ) -> Result<SandboxAuthority, AttachmentError> {
+        PostgresAttachmentRepository::load_authority(self, connection, organization_id, sandbox_id)
+            .await
+    }
+
+    async fn load(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+    ) -> Result<AttachmentRecord, AttachmentError> {
+        PostgresAttachmentRepository::load(self, connection, organization_id, sandbox_id).await
+    }
+
+    async fn publish(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+        descriptor: &AttachmentDescriptor,
+        expected_generation: i64,
+    ) -> Result<AttachmentRecord, AttachmentError> {
+        PostgresAttachmentRepository::publish(
+            self,
+            connection,
+            organization_id,
+            sandbox_id,
+            descriptor,
+            expected_generation,
+        )
+        .await
+    }
+
+    async fn invalidate(
+        &self,
+        connection: Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+        expected_generation: Option<i64>,
+    ) -> Result<bool, AttachmentError> {
+        PostgresAttachmentRepository::invalidate(
+            self,
+            connection,
+            organization_id,
+            sandbox_id,
+            expected_generation,
+        )
+        .await
+    }
+
+    async fn load_binding(
+        &self,
+        connection: Connection<'_>,
+        binding_id: &str,
+    ) -> Result<Option<StoredBinding>, AttachmentError> {
+        PostgresAttachmentRepository::load_binding(self, connection, binding_id).await
+    }
+
+    async fn save_binding(
+        &self,
+        connection: Connection<'_>,
+        binding_id: &str,
+        metadata: &(i64, String, String, String),
+    ) -> Result<(), AttachmentError> {
+        PostgresAttachmentRepository::save_binding(self, connection, binding_id, metadata).await
+    }
+
+    async fn revoke_binding(
+        &self,
+        connection: Connection<'_>,
+        binding_id: &str,
+    ) -> Result<(), AttachmentError> {
+        PostgresAttachmentRepository::revoke_binding(self, connection, binding_id).await
     }
 }
 
@@ -555,5 +1075,391 @@ mod tests {
         assert!(statements.iter().any(|sql| sql.contains("organizations")));
         assert!(statements.iter().any(|sql| sql.contains("api_keys")));
         assert!(statements.iter().any(|sql| sql.contains("audit_log")));
+    }
+
+    /// Two deployments, one Rust and one Python, must agree on the key or they
+    /// would not exclude each other. These values come from the reference's own
+    /// derivation: `int.from_bytes(sha256(...).digest()[:8], "big", signed=True)`.
+    #[test]
+    fn the_attachment_lock_key_is_derived_the_reference_way() {
+        assert_eq!(
+            lock_key("attachment", "org_1", "sbx_1"),
+            2_383_550_042_504_413_011
+        );
+        assert_eq!(
+            lock_key("attachment", "org_000000000000", "sbx_000000000000"),
+            7_029_376_978_656_447_088
+        );
+        // The namespace is part of the input, not a prefix of the result.
+        assert_ne!(
+            lock_key("attachment", "org_1", "sbx_1"),
+            lock_key("bindings", "org_1", "sbx_1")
+        );
+    }
+
+    #[test]
+    fn the_attachment_migration_matches_the_sqlite_schema() {
+        assert_eq!(ATTACHMENT_MIGRATIONS.len(), 1);
+        assert_eq!(ATTACHMENT_MIGRATIONS[0].version, 1);
+        let statements = ATTACHMENT_MIGRATIONS[0].statements;
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("cp_runtime_attachments_v1"))
+        );
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("cp_provider_bindings_v1"))
+        );
+        // Wide enough for the generators SQLite increments without a bound.
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("generation BIGINT"))
+        );
+        assert!(statements.iter().any(|sql| sql.contains("version BIGINT")));
+    }
+}
+
+/// Checks that need a real server, because the SQL is the thing under test.
+///
+/// Run against a disposable database:
+///
+/// ```text
+/// SANDBOX_TEST_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/db \
+///     cargo test -p bespokelabs-sandbox-server postgres_tests -- --ignored
+/// ```
+///
+/// The test drops and recreates the tables it needs, so point it at nothing
+/// that matters.
+#[cfg(test)]
+mod postgres_tests {
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::{
+        ATTACHMENT_JOURNAL, ATTACHMENT_MIGRATIONS, AttachmentDescriptor,
+        PostgresAttachmentRepository, apply_migrations,
+    };
+
+    /// These tests recreate the same tables, so they run one at a time.
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn pool() -> Option<(sqlx::PgPool, tokio::sync::MutexGuard<'static, ()>)> {
+        let url = std::env::var("SANDBOX_TEST_DATABASE_URL").ok()?;
+        let guard = TEST_LOCK.lock().await;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to the test database");
+        Some((pool, guard))
+    }
+
+    async fn repository(pool: &sqlx::PgPool) -> PostgresAttachmentRepository {
+        for table in [
+            ATTACHMENT_JOURNAL,
+            "cp_runtime_attachments_v1",
+            "cp_provider_bindings_v1",
+        ] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+                .execute(pool)
+                .await
+                .expect("drop");
+        }
+        // The reference refuses to create the attachment tables unless the
+        // sandbox tables are already there; the same requirement holds here.
+        for table in ["sandboxes"] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS {table} CASCADE"))
+                .execute(pool)
+                .await
+                .expect("drop");
+        }
+        sqlx::query(
+            "CREATE TABLE sandboxes (
+                 id TEXT PRIMARY KEY,
+                 organization_id TEXT NOT NULL,
+                 backend TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 version BIGINT NOT NULL DEFAULT 1,
+                 provider_resource_id TEXT
+             )",
+        )
+        .execute(pool)
+        .await
+        .expect("sandboxes");
+        sqlx::query(
+            "INSERT INTO sandboxes(id, organization_id, backend, status)
+             VALUES ('sbx_1', 'org_1', 'docker', 'running')",
+        )
+        .execute(pool)
+        .await
+        .expect("sandbox row");
+        PostgresAttachmentRepository::connect(pool.clone())
+            .await
+            .expect("attachment migrations")
+    }
+
+    /// `remote_workdir` is only meaningful on the backends that expose a
+    /// filesystem, so a descriptor with one has to name one of those.
+    fn descriptor(workdir: Option<&str>) -> AttachmentDescriptor {
+        let backend = if workdir.is_some() {
+            "daytona"
+        } else {
+            "modal"
+        };
+        AttachmentDescriptor::new(
+            backend,
+            "binding_1",
+            1,
+            "container_1",
+            workdir.map(str::to_string),
+            None,
+        )
+        .expect("descriptor")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs SANDBOX_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn a_descriptor_round_trips_through_the_attachment_tables() {
+        let Some((pool, _guard)) = pool().await else {
+            return;
+        };
+        let repository = repository(&pool).await;
+
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let published = repository
+                .publish(connection.handle(), "org_1", "sbx_1", &descriptor(None), 0)
+                .await
+                .expect("first publish");
+            assert_eq!((published.generation, published.version), (1, 1));
+            connection.commit().await.expect("commit");
+        }
+
+        // Publishing the same descriptor again is a no-op, not a new version.
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let again = repository
+                .publish(connection.handle(), "org_1", "sbx_1", &descriptor(None), 1)
+                .await
+                .expect("repeat publish");
+            assert_eq!((again.generation, again.version), (1, 1));
+            connection.commit().await.expect("commit");
+        }
+
+        // A stale generation loses the compare-and-set.
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let conflict = repository
+                .publish(connection.handle(), "org_1", "sbx_1", &descriptor(None), 0)
+                .await
+                .expect_err("stale generation");
+            assert_eq!(conflict.message, "Attachment generation changed.");
+            connection.rollback().await.expect("rollback");
+        }
+
+        // A changed descriptor stamps a new generation.
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let changed = repository
+                .publish(
+                    connection.handle(),
+                    "org_1",
+                    "sbx_1",
+                    &descriptor(Some("/work")),
+                    1,
+                )
+                .await
+                .expect("second publish");
+            assert_eq!((changed.generation, changed.version), (2, 2));
+            connection.commit().await.expect("commit");
+        }
+
+        let mut connection = repository.transaction().await.expect("transaction");
+        let loaded = repository
+            .load(connection.handle(), "org_1", "sbx_1")
+            .await
+            .expect("load");
+        assert_eq!(loaded.generation, 2);
+        assert_eq!(loaded.descriptor, Some(descriptor(Some("/work"))));
+        connection.commit().await.expect("commit");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs SANDBOX_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn invalidation_tombstones_and_keeps_the_generation_counting() {
+        let Some((pool, _guard)) = pool().await else {
+            return;
+        };
+        let repository = repository(&pool).await;
+
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let stale = repository
+                .invalidate(connection.handle(), "org_1", "sbx_1", Some(1))
+                .await
+                .expect("stale invalidation");
+            assert!(!stale, "no row yet, so generation 1 cannot match");
+            connection.commit().await.expect("commit");
+        }
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            repository
+                .publish(connection.handle(), "org_1", "sbx_1", &descriptor(None), 0)
+                .await
+                .expect("publish");
+            connection.commit().await.expect("commit");
+        }
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let invalidated = repository
+                .invalidate(connection.handle(), "org_1", "sbx_1", Some(1))
+                .await
+                .expect("invalidate");
+            assert!(invalidated);
+            connection.commit().await.expect("commit");
+        }
+
+        let mut connection = repository.transaction().await.expect("transaction");
+        let loaded = repository
+            .load(connection.handle(), "org_1", "sbx_1")
+            .await
+            .expect("load");
+        assert_eq!(loaded.generation, 2);
+        assert_eq!(loaded.descriptor, None);
+        connection.commit().await.expect("commit");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs SANDBOX_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn a_binding_only_advances_to_a_newer_version() {
+        let Some((pool, _guard)) = pool().await else {
+            return;
+        };
+        let repository = repository(&pool).await;
+        let v1 = (1, "modal".to_string(), "acct".to_string(), "d1".to_string());
+        let v2 = (2, "modal".to_string(), "acct".to_string(), "d2".to_string());
+
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            repository
+                .save_binding(connection.handle(), "binding_1", &v1)
+                .await
+                .expect("first version");
+            // Repeating the same active version is accepted; a different digest
+            // at the same version is not.
+            repository
+                .save_binding(connection.handle(), "binding_1", &v1)
+                .await
+                .expect("same version repeats");
+            let tampered = (
+                1,
+                "modal".to_string(),
+                "acct".to_string(),
+                "other".to_string(),
+            );
+            assert!(
+                repository
+                    .save_binding(connection.handle(), "binding_1", &tampered)
+                    .await
+                    .is_err()
+            );
+            // And an older version never replaces a newer one.
+            repository
+                .save_binding(connection.handle(), "binding_1", &v2)
+                .await
+                .expect("second version");
+            assert!(
+                repository
+                    .save_binding(connection.handle(), "binding_1", &v1)
+                    .await
+                    .is_err()
+            );
+            connection.commit().await.expect("commit");
+        }
+
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            let stored = repository
+                .load_binding(connection.handle(), "binding_1")
+                .await
+                .expect("load binding")
+                .expect("binding exists");
+            assert_eq!(stored.version, 2);
+            assert_eq!(stored.metadata_digest, "d2");
+            assert_eq!(stored.state, "active");
+            connection.commit().await.expect("commit");
+        }
+
+        // Revocation blocks the same version from coming back.
+        {
+            let mut connection = repository.transaction().await.expect("transaction");
+            repository
+                .revoke_binding(connection.handle(), "binding_1")
+                .await
+                .expect("revoke");
+            connection.commit().await.expect("commit");
+        }
+        let mut connection = repository.transaction().await.expect("transaction");
+        assert!(
+            repository
+                .save_binding(connection.handle(), "binding_1", &v2)
+                .await
+                .is_err()
+        );
+        let stored = repository
+            .load_binding(connection.handle(), "binding_1")
+            .await
+            .expect("load binding")
+            .expect("binding exists");
+        assert_eq!(stored.state, "revoked");
+        connection.commit().await.expect("commit");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs SANDBOX_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn authority_is_tenant_scoped_and_never_names_the_sandbox() {
+        let Some((pool, _guard)) = pool().await else {
+            return;
+        };
+        let repository = repository(&pool).await;
+
+        let mut connection = repository.transaction().await.expect("transaction");
+        let authority = repository
+            .load_authority(connection.handle(), "org_1", "sbx_1")
+            .await
+            .expect("authority");
+        assert_eq!(authority.status, "running");
+        assert_eq!(authority.version, 1);
+        let error = repository
+            .load_authority(connection.handle(), "org_other", "sbx_1")
+            .await
+            .expect_err("cross-tenant read");
+        assert!(!error.message.contains("sbx_1"));
+        connection.commit().await.expect("commit");
+    }
+
+    /// The journal must be readable by the store's own migrations and refuse to
+    /// run when the sandbox tables are missing.
+    #[tokio::test]
+    #[ignore = "needs SANDBOX_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn the_sandbox_tables_are_a_prerequisite() {
+        let Some((pool, _guard)) = pool().await else {
+            return;
+        };
+        sqlx::query("DROP TABLE IF EXISTS sandboxes CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop");
+        let refused = apply_migrations(
+            &pool,
+            "attachment_schema_migrations_probe",
+            ATTACHMENT_MIGRATIONS,
+            Some("sandboxes"),
+            "Runtime attachments require the sandbox record database",
+        )
+        .await;
+        assert!(refused.is_err());
     }
 }
