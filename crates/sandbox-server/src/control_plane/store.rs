@@ -194,6 +194,22 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The payload a creation is fingerprinted against when the caller sends none:
+/// `{"backend": backend, **config}`, with the config winning on a key clash.
+///
+/// Both stores use this, so the same request has the same fingerprint whichever
+/// database the deployment runs on.
+pub fn creation_fingerprint_payload(backend: &str, config: &Value) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("backend".into(), json!(backend));
+    if let Some(entries) = config.as_object() {
+        for (key, value) in entries {
+            payload.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(payload)
+}
+
 pub fn token_urlsafe(bytes: usize) -> String {
     use rand::RngCore;
     let mut buffer = vec![0u8; bytes];
@@ -2052,7 +2068,7 @@ impl ControlPlaneStore {
         let sandbox_id = new_id("sbx");
         let fingerprint = request_fingerprint(
             &self.pepper,
-            request_payload.unwrap_or(&json!({"backend": backend, "config": config})),
+            request_payload.unwrap_or(&creation_fingerprint_payload(backend, config)),
         );
         let idle_timeout_secs = config.get("idle_timeout_secs").and_then(Value::as_i64);
         let requested_timeout = config.get("timeout_secs").and_then(Value::as_i64);
