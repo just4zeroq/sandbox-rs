@@ -17,6 +17,11 @@ use crate::types::{
     SnapshotKind,
 };
 
+/// Static capability declaration, without constructing a client.
+pub fn declared_capabilities() -> BackendCapabilities {
+    caps()
+}
+
 fn caps() -> BackendCapabilities {
     BackendCapabilities {
         commands: true,

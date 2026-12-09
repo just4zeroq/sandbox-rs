@@ -15,7 +15,7 @@ use crate::control_plane::labels::{labels_from_value, validate_labels};
 use crate::control_plane::models::{
     AlertConfiguration, OrganizationPolicy, SandboxRecord, Webhook,
 };
-use crate::control_plane::router::{BackendRouter, PlacementConstraints};
+use crate::control_plane::router::{BackendRouter, PlacementRequest, PlacementStrategy};
 use crate::control_plane::store::{AlertUpdate, ControlPlaneStore, PolicyUpdate, RetentionUpdate};
 
 pub struct ControlPlaneService {
@@ -34,7 +34,7 @@ impl ControlPlaneService {
         Self {
             store,
             authority,
-            router: Arc::new(tokio::sync::RwLock::new(BackendRouter::new())),
+            router: Arc::new(tokio::sync::RwLock::new(BackendRouter::default())),
             coordinator,
         }
     }
@@ -98,10 +98,13 @@ impl ControlPlaneService {
             })
             .unwrap_or_else(|| json!({}));
 
-        let placement = PlacementConstraints {
-            preferred_backends: request
-                .get("placement")
-                .and_then(|p| p.get("preferred_backends"))
+        let placement = request
+            .get("placement")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let mut placement_request = PlacementRequest {
+            preferred_backends: placement
+                .get("preferred_backends")
                 .and_then(Value::as_array)
                 .map(|items| {
                     items
@@ -110,9 +113,8 @@ impl ControlPlaneService {
                         .collect()
                 })
                 .unwrap_or_default(),
-            excluded_backends: request
-                .get("placement")
-                .and_then(|p| p.get("excluded_backends"))
+            excluded_backends: placement
+                .get("excluded_backends")
                 .and_then(Value::as_array)
                 .map(|items| {
                     items
@@ -121,28 +123,31 @@ impl ControlPlaneService {
                         .collect()
                 })
                 .unwrap_or_default(),
-            strategy: crate::control_plane::router::PlacementStrategy::parse(
-                request
-                    .get("placement")
-                    .and_then(|p| p.get("strategy"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("balanced"),
-            ),
             ..Default::default()
         };
+        if let Some(strategy) = placement
+            .get("strategy")
+            .and_then(Value::as_str)
+            .and_then(PlacementStrategy::parse)
+        {
+            placement_request.strategy = strategy;
+        }
+        let placement_request = placement_request
+            .normalized()
+            .map_err(|message| ControlPlaneError::new(400, "invalid_placement", message))?;
 
-        let all_records = self
-            .store
-            .list_sandboxes(&principal.organization_id, None)
-            .await?;
         let decision = {
+            let allowed: Vec<String> = sandbox::backends::BACKENDS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
             let router = self.router.read().await;
-            router.place(requested_backend.as_deref(), &placement, &all_records)?
+            router.select(&placement_request, &allowed, None, None)?
         };
-        let backend = decision.backend;
+        let backend = decision.selected_backend.clone();
 
         let labels = labels_from_value(request.get("labels"));
-        validate_labels(&labels)
+        validate_labels(Some(&labels), false)
             .map_err(|message| ControlPlaneError::new(400, "invalid_labels", message))?;
 
         // Serialize provisioning for this tenant.

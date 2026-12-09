@@ -3,6 +3,7 @@
 pub mod accounting;
 pub mod agent_usage;
 pub mod api;
+pub mod attachments;
 pub mod costs;
 pub mod errors;
 pub mod executions;
@@ -14,6 +15,7 @@ pub mod reaper;
 pub mod reconciliation;
 pub mod resource_metrics;
 pub mod router;
+pub mod runtime;
 pub mod security;
 pub mod service;
 pub mod store;
@@ -21,6 +23,7 @@ pub mod webhooks;
 
 pub use api::{ApiState, router as create_app};
 pub use models::{AlertConfiguration, OrganizationPolicy, SandboxRecord};
-pub use router::{BackendRouter, PlacementConstraints, PlacementStrategy};
+pub use router::{BackendRouter, PlacementRequest, PlacementStrategy};
+pub use runtime::{AgentOptions, SandboxRuntime};
 pub use service::ControlPlaneService;
 pub use store::ControlPlaneStore;
