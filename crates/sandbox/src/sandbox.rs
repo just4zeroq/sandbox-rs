@@ -11,10 +11,12 @@ use std::time::Instant;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::_jobs;
 use crate::_transfer;
 use crate::_usage;
 use crate::agents::{AgentContext, AgentSandbox, AgentSession, AgentSpecKind};
 use crate::backends::{BACKENDS, create_backend_client};
+use crate::callbacks::ExternalFunctions;
 use crate::exceptions::{ErrorKind, SandboxError, constructors};
 use crate::presets::{self, SandboxPreset};
 use crate::pricing;
@@ -427,6 +429,35 @@ impl Sandbox {
         telemetry::span(telemetry::OP_EXEC, &backend, BTreeMap::new(), async {
             let result = session.execute_code(code, language).await?;
             Ok(result)
+        })
+        .await
+    }
+
+    /// Execute code with execution-scoped synchronous host callbacks.
+    ///
+    /// This is the Rust equivalent of Python's
+    /// `execute_code(..., external_functions=...)`. Only the Monty backend
+    /// supports host callbacks; other backends raise a feature error.
+    pub async fn execute_code_with_callbacks(
+        &self,
+        code: &str,
+        language: &str,
+        callbacks: &ExternalFunctions,
+    ) -> Result<SandboxResult, SandboxError> {
+        self.check_alive()?;
+        let backend = self.config.backend.clone();
+        if backend != "monty" {
+            return Err(constructors::feature(
+                "external_functions is supported only by local Monty executions",
+            )
+            .backend(backend)
+            .op("exec"));
+        }
+        let session = &self.session;
+        telemetry::span(telemetry::OP_EXEC, &backend, BTreeMap::new(), async {
+            session
+                .execute_code_with_callbacks(code, language, callbacks)
+                .await
         })
         .await
     }
@@ -1152,24 +1183,45 @@ impl SandboxClient {
     }
 
     pub async fn control(&self) -> Result<Box<dyn crate::protocols::SandboxControl>, SandboxError> {
-        Err(constructors::feature(format!(
-            "The '{}' backend does not support bounded control",
-            self.backend_name
-        ))
-        .backend(&self.backend_name)
-        .op("control"))
+        self.backend_client.control().await.map_err(|err| {
+            if err.is(crate::exceptions::ErrorKind::FeatureNotSupported) {
+                constructors::feature(format!(
+                    "The '{}' backend does not support bounded control",
+                    self.backend_name
+                ))
+                .backend(&self.backend_name)
+                .op("control")
+            } else {
+                err
+            }
+        })
     }
 
     pub async fn submit_job(&self, spec: &JobSpec) -> Result<String, SandboxError> {
+        _jobs::check_supports_jobs(
+            &self.backend_name,
+            _jobs::backend_supports_jobs(&self.backend_name),
+            "submit_job",
+        )?;
         spec.validate()?;
         self.backend_client.submit_job(spec).await
     }
 
     pub async fn job_status(&self, job_id: &str) -> Result<JobStatus, SandboxError> {
+        _jobs::check_supports_jobs(
+            &self.backend_name,
+            _jobs::backend_supports_jobs(&self.backend_name),
+            "job_status",
+        )?;
         self.backend_client.job_status(job_id).await
     }
 
     pub async fn job_logs(&self, job_id: &str, tail: Option<i32>) -> Result<String, SandboxError> {
+        _jobs::check_supports_jobs(
+            &self.backend_name,
+            _jobs::backend_supports_jobs(&self.backend_name),
+            "job_logs",
+        )?;
         if tail.is_some_and(|t| t < 0) {
             return Err(constructors::config("tail must be >= 0"));
         }
@@ -1177,6 +1229,11 @@ impl SandboxClient {
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatus, SandboxError> {
+        _jobs::check_supports_jobs(
+            &self.backend_name,
+            _jobs::backend_supports_jobs(&self.backend_name),
+            "cancel_job",
+        )?;
         self.backend_client.cancel_job(job_id).await
     }
 
@@ -1187,35 +1244,25 @@ impl SandboxClient {
         poll_secs: f64,
         on_poll: Option<Arc<dyn Fn(&JobStatus) + Send + Sync>>,
     ) -> Result<JobStatus, SandboxError> {
-        let start = Instant::now();
-        let mut failures = 0;
-        loop {
-            match self.job_status(job_id).await {
-                Ok(status) => {
-                    failures = 0;
-                    if let Some(callback) = &on_poll {
-                        callback(&status);
-                    }
-                    if status.done() {
-                        return Ok(status);
-                    }
-                }
-                Err(err) => {
-                    failures += 1;
-                    if failures >= 5 {
-                        return Err(err);
-                    }
-                }
-            }
-            if let Some(timeout) = timeout_secs {
-                if start.elapsed().as_secs_f64() >= timeout {
-                    return Err(constructors::timeout(format!(
-                        "Timed out waiting for job '{job_id}'"
-                    )));
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_secs_f64(poll_secs)).await;
-        }
+        _jobs::check_supports_jobs(
+            &self.backend_name,
+            _jobs::backend_supports_jobs(&self.backend_name),
+            "wait_job",
+        )?;
+        let backend = self.backend_client.clone();
+        _jobs::wait_async(
+            move |id| {
+                let backend = backend.clone();
+                async move { backend.job_status(&id).await }
+            },
+            job_id,
+            timeout_secs,
+            poll_secs,
+            on_poll
+                .as_ref()
+                .map(|callback| callback.as_ref() as &dyn Fn(&JobStatus)),
+        )
+        .await
     }
 }
 

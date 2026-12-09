@@ -5,6 +5,7 @@ pub mod agent_usage;
 pub mod api;
 pub mod costs;
 pub mod errors;
+pub mod executions;
 pub mod labels;
 pub mod models;
 pub mod policy;

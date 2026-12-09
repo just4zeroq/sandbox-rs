@@ -10,8 +10,6 @@ use serde_json::Value;
 
 use crate::exceptions::{SandboxError, constructors};
 
-pub type ExternalFunctions = BTreeMap<String, serde_json::Value>;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {

@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use crate::callbacks::{CallbackScope, ExternalFunctions};
 use crate::exceptions::{SandboxError, constructors};
 use crate::protocols::{SandboxBackendClient, SandboxBackendSession};
 use crate::types::{
@@ -425,16 +426,31 @@ impl SandboxBackendSession for MontySession {
     fn provider_resource_id(&self) -> Option<String> {
         None
     }
-    fn execute_code_with_callbacks(
+    async fn execute_code_with_callbacks(
         &self,
         code: &str,
         language: &str,
-        callbacks: &Value,
+        callbacks: &ExternalFunctions,
     ) -> Result<SandboxResult, SandboxError> {
-        let _ = (code, language, callbacks);
-        Err(constructors::feature(
-            "Monty callbacks are not available in this build",
-        ))
+        if !is_python_language(language) {
+            return Err(constructors::feature(format!(
+                "Monty supports Python execution only, got '{language}'"
+            ))
+            .backend("monty"));
+        }
+        if callbacks.is_empty() {
+            return self.execute_code(code, language).await;
+        }
+
+        let mut scope = CallbackScope::start(callbacks).await?;
+        let combined = format!(
+            "{}\nexec(compile({}, '<sandbox>', 'exec'), globals())\n",
+            scope.bridge_script(),
+            python_repr(code)
+        );
+        let result = self.inner.execute_code(&combined, language).await;
+        scope.close().await;
+        result
     }
     async fn execute_code(
         &self,

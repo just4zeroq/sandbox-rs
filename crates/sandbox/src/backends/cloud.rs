@@ -32,17 +32,24 @@ pub struct CloudProvider {
 
 fn caps(
     image_based: bool,
+    dockerfile: bool,
     network: &[&str],
+    network_option_keys: &[&str],
     snapshots: &[&str],
     expose_port: bool,
+    suspend_wake: bool,
+    resource_usage: bool,
     docker: bool,
 ) -> BackendCapabilities {
     BackendCapabilities::builder()
         .image_based(image_based)
+        .dockerfile(dockerfile)
         .network_modes(network.iter().copied().map(String::from))
+        .network_option_keys(network_option_keys.iter().copied().map(String::from))
         .snapshot_kinds(snapshots.iter().copied().map(String::from))
         .expose_port(expose_port)
-        .resource_usage(image_based)
+        .suspend_wake(suspend_wake)
+        .resource_usage(resource_usage)
         .docker(docker)
         .build()
 }
@@ -56,8 +63,16 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             base_url_env: "DAYTONA_API_URL",
             caps: caps(
                 true,
+                true,
                 &["public", "none", "allowlist"],
-                &["filesystem"],
+                &[
+                    "network_block_all",
+                    "network_allow_list",
+                    "domain_allow_list",
+                ],
+                &[],
+                true,
+                false,
                 true,
                 true,
             ),
@@ -67,14 +82,24 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             credential_env: &["E2B_API_KEY"],
             default_base_url: "https://api.e2b.dev",
             base_url_env: "E2B_API_URL",
-            caps: caps(true, &[], &["filesystem"], true, false),
+            caps: caps(false, false, &[], &[], &[], true, false, true, false),
         },
         "novita" => CloudProvider {
             name: "novita",
             credential_env: &["NOVITA_API_KEY"],
             default_base_url: "https://api.novita.ai",
             base_url_env: "NOVITA_API_URL",
-            caps: caps(false, &[], &["filesystem"], true, false),
+            caps: caps(
+                false,
+                false,
+                &[],
+                &["network", "allow_internet_access"],
+                &[],
+                true,
+                false,
+                false,
+                false,
+            ),
         },
         "boxd" => CloudProvider {
             name: "boxd",
@@ -82,9 +107,13 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             default_base_url: "https://api.boxd.sh",
             base_url_env: "BOXD_API_URL",
             caps: caps(
-                true,
+                false,
+                false,
                 &["public", "none", "allowlist"],
-                &["filesystem"],
+                &[],
+                &[],
+                true,
+                false,
                 true,
                 false,
             ),
@@ -96,9 +125,13 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             base_url_env: "MARITIME_API_URL",
             caps: caps(
                 false,
+                false,
                 &["public", "none", "allowlist"],
-                &["filesystem"],
+                &["network"],
+                &[],
                 true,
+                false,
+                false,
                 false,
             ),
         },
@@ -109,8 +142,12 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             base_url_env: "TENSORLAKE_API_URL",
             caps: caps(
                 true,
+                false,
                 &["public", "none"],
+                &["allow_internet_access"],
                 &["filesystem", "memory"],
+                true,
+                true,
                 true,
                 false,
             ),
@@ -122,8 +159,17 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             base_url_env: "MODAL_SERVER_URL",
             caps: caps(
                 true,
+                true,
                 &["public", "none", "allowlist"],
-                &["filesystem"],
+                &[
+                    "block_network",
+                    "outbound_cidr_allowlist",
+                    "outbound_domain_allowlist",
+                    "cidr_allowlist",
+                ],
+                &[],
+                true,
+                false,
                 true,
                 false,
             ),
@@ -133,22 +179,38 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
             credential_env: &["RUNPOD_API_KEY"],
             default_base_url: "https://api.runpod.io/graphql",
             base_url_env: "RUNPOD_API_URL",
-            caps: caps(true, &[], &[], false, false),
+            caps: caps(false, false, &[], &[], &[], false, false, true, false),
         },
         "kubernetes" => CloudProvider {
             name: "kubernetes",
             credential_env: &[],
             default_base_url: "http://localhost:8080",
             base_url_env: "KUBERNETES_API_URL",
-            caps: caps(true, &["public", "none", "allowlist"], &[], true, true),
+            caps: caps(
+                true,
+                true,
+                &["public", "none", "allowlist"],
+                &[],
+                &[],
+                true,
+                false,
+                false,
+                true,
+            ),
         },
-        "gcp_batch" => CloudProvider {
-            name: "gcp_batch",
-            credential_env: &["GOOGLE_APPLICATION_CREDENTIALS"],
-            default_base_url: "https://batch.googleapis.com/v1",
-            base_url_env: "GCP_BATCH_API_URL",
-            caps: caps(false, &[], &[], false, false),
-        },
+        "gcp_batch" => {
+            let mut caps = caps(false, false, &[], &[], &[], false, false, false, false);
+            caps.commands = false;
+            caps.sessions = false;
+            caps.directory_transfer = false;
+            CloudProvider {
+                name: "gcp_batch",
+                credential_env: &["GOOGLE_APPLICATION_CREDENTIALS"],
+                default_base_url: "https://batch.googleapis.com/v1",
+                base_url_env: "GCP_BATCH_API_URL",
+                caps,
+            }
+        }
         _ => return None,
     };
     Some(p)

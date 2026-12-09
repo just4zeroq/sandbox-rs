@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::callbacks::ExternalFunctions;
 use crate::exceptions::{SandboxError, constructors};
 use crate::types::{
     AgentRunResult, ExposedPort, FileInfo, NetworkPolicy, SandboxResult, SnapshotInfo, SnapshotKind,
@@ -267,6 +268,19 @@ impl RemoteSandbox {
     ) -> Result<RemoteSandboxResult, RemoteSandboxError> {
         self.execute("execute_code", json!({"code": code, "language": language}))
             .await
+    }
+
+    pub async fn execute_code_with_callbacks(
+        &self,
+        _code: &str,
+        _language: &str,
+        _callbacks: &ExternalFunctions,
+    ) -> Result<RemoteSandboxResult, RemoteSandboxError> {
+        Err(RemoteSandboxError {
+            message: "external_functions cannot be sent over HTTP; use local Monty".into(),
+            status: None,
+            code: Some("feature_not_supported".into()),
+        })
     }
 
     pub async fn execute_command(

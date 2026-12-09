@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::callbacks::ExternalFunctions;
 use crate::exceptions::{SandboxError, constructors};
 use crate::types::{
     AppListing, AppStopResult, BackendCapabilities, ExposedPort, FileInfo, ImageBuildSpec,
@@ -72,11 +73,11 @@ pub trait SandboxBackendSession: Send + Sync {
         ))
     }
 
-    fn execute_code_with_callbacks(
+    async fn execute_code_with_callbacks(
         &self,
         code: &str,
         language: &str,
-        _callbacks: &serde_json::Value,
+        _callbacks: &ExternalFunctions,
     ) -> Result<SandboxResult, SandboxError> {
         let _ = (code, language);
         Err(constructors::feature(
@@ -190,6 +191,12 @@ pub trait SandboxBackendClient: Send + Sync {
 
     async fn list_images(&self, _prefix: Option<&str>) -> Result<Vec<ImageInfo>, SandboxError> {
         Err(constructors::feature("Backend cannot list images"))
+    }
+
+    async fn control(&self) -> Result<Box<dyn SandboxControl>, SandboxError> {
+        Err(constructors::feature(
+            "Backend does not support bounded control",
+        ))
     }
 
     async fn submit_job(&self, _spec: &JobSpec) -> Result<String, SandboxError> {
@@ -323,6 +330,10 @@ pub trait SandboxControl: Send + Sync {
         probe_timeout: f64,
     ) -> Result<Option<bool>, SandboxError>;
 }
+
+/// Rust is async-native, so the async control protocol is the same object.
+pub trait AsyncSandboxControl: SandboxControl {}
+impl<T: SandboxControl + ?Sized> AsyncSandboxControl for T {}
 
 const LEGACY_IMAGE_BACKENDS: &[&str] = &["docker", "daytona", "modal", "tensorlake", "kubernetes"];
 const LEGACY_RESOURCE_USAGE_BACKENDS: &[&str] = &[

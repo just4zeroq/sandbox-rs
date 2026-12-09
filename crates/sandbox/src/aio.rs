@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::callbacks::ExternalFunctions;
 use crate::exceptions::SandboxError;
 use crate::sandbox::{Sandbox, SandboxClient, SandboxOptions};
 use crate::types::{
     AppListing, AppStopResult, ImageBuildSpec, ImageInfo, JobSpec, JobStatus, SandboxListing,
-    SandboxSessionState, SnapshotInfo,
+    SandboxResult, SandboxSessionState, SnapshotInfo,
 };
 
 /// Async wrapper around `Sandbox`. All methods are async in the Rust SDK.
@@ -33,6 +34,17 @@ impl AsyncSandbox {
 
     pub fn inner(&self) -> &Sandbox {
         &self.inner
+    }
+
+    pub async fn execute_code_with_callbacks(
+        &self,
+        code: &str,
+        language: &str,
+        callbacks: &ExternalFunctions,
+    ) -> Result<SandboxResult, SandboxError> {
+        self.inner
+            .execute_code_with_callbacks(code, language, callbacks)
+            .await
     }
 
     pub async fn destroy(&self) -> Result<(), SandboxError> {

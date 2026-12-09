@@ -4,6 +4,7 @@
 //! Local, Safehouse, Docker, Ray, Daytona, Tensorlake, Modal, RunPod, E2B,
 //! Novita, boxd, Maritime, Kubernetes and GCP Batch backends.
 
+pub mod callbacks;
 pub mod exceptions;
 pub mod presets;
 pub mod pricing;
@@ -28,6 +29,9 @@ pub use agents::{
     InsideAgentSpec, OutsideAgentSpec,
 };
 pub use aio::{AsyncSandbox, AsyncSandboxClient};
+pub use callbacks::{
+    Callback, CallbackScope, ExternalFunctions, FunctionCall, HostCallback, is_valid_identifier,
+};
 pub use exceptions::{
     ErrorCode, ErrorKind, ErrorOutcome, SandboxError, constructors as error_constructors,
 };

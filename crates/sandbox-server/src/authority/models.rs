@@ -125,10 +125,7 @@ impl Principal {
     }
 
     pub fn allows(&self, scope: Scope) -> bool {
-        if self.scopes.contains(&Scope::Admin)
-            || self.scopes.contains(&Scope::Wildcard)
-            || self.scopes.contains(&scope)
-        {
+        if self.scopes.contains(&Scope::Wildcard) || self.scopes.contains(&scope) {
             return true;
         }
         let legacy_write_scope = matches!(
@@ -139,6 +136,14 @@ impl Principal {
                 | Scope::ProvidersReconcile
         );
         legacy_write_scope && self.scopes.contains(&Scope::SandboxesWrite)
+    }
+
+    /// String-scope form used by the hosted-job and control-plane routes.
+    pub fn allows_str(&self, scope: &str) -> bool {
+        match Scope::parse(scope) {
+            Some(parsed) => self.allows(parsed),
+            None => false,
+        }
     }
 
     pub fn with_scope(mut self, scope: Scope) -> Self {

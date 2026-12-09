@@ -5,6 +5,7 @@ mod common;
 mod control_plane;
 mod jobs;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -18,7 +19,7 @@ use authority::interfaces::AuthorityStore;
 use authority::store::{InMemoryAuthorityStore, SQLiteAuthorityStore};
 use common::coordination::{LeaseCoordinator, SQLiteLeaseCoordinator};
 use control_plane::{ControlPlaneService, ControlPlaneStore};
-use jobs::{JobService, JobStore};
+use jobs::{HostedJobConfiguration, JobRepository, SQLiteJobRepository, hosted_job_hmac};
 
 #[derive(Debug, Parser)]
 #[command(name = "sandbox-server", about = "Self-hosted sandbox control plane")]
@@ -101,12 +102,20 @@ async fn main() -> anyhow::Result<()> {
         .connect(&cli.database)
         .await?;
 
-    let authority = Arc::new(SQLiteAuthorityStore::new(pool.clone()));
-    authority.migrate().await?;
+    let authority_store = Arc::new(SQLiteAuthorityStore::new(pool.clone()));
+    authority_store.migrate().await?;
+    let authority: Arc<dyn AuthorityStore> = authority_store;
     let control_store = ControlPlaneStore::new(pool.clone());
     control_store.migrate().await?;
-    let job_store = JobStore::new(pool.clone());
-    job_store.migrate().await?;
+
+    let hmac_secret = std::env::var("SANDBOX_JOB_HMAC_SECRET")
+        .map(|value| value.into_bytes())
+        .unwrap_or_else(|_| b"sandbox-server-default-hosted-job-hmac-secret".to_vec());
+    if hmac_secret.len() < 32 {
+        anyhow::bail!("SANDBOX_JOB_HMAC_SECRET must be at least 32 bytes");
+    }
+    let repository: Arc<dyn JobRepository> =
+        Arc::new(SQLiteJobRepository::new(pool.clone(), hosted_job_hmac(&hmac_secret)).await?);
 
     let lease_coordinator = SQLiteLeaseCoordinator::new(pool.clone());
     lease_coordinator.initialize().await?;
@@ -117,7 +126,16 @@ async fn main() -> anyhow::Result<()> {
         authority.clone(),
         coordinator,
     ));
-    let job_service = Arc::new(JobService::new(job_store, authority));
+    let job_configuration = HostedJobConfiguration {
+        bindings: Vec::new(),
+        submit_bindings: BTreeMap::new(),
+        hmac_secret: hmac_secret.clone(),
+        admit: Arc::new(|_, _, _| false),
+        job_lifetime: None,
+        expose_provider_resource_id: false,
+    };
+    let (jobs_router, _job_service) = jobs::create_app(authority, repository, job_configuration)
+        .map_err(|message| anyhow::anyhow!(message))?;
 
     let app = Router::new()
         .route("/", get(dashboard))
@@ -126,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/static/dashboard.css", get(css_response))
         .route("/static/dashboard.js", get(js_response))
         .merge(control_plane::create_app(cp_service))
-        .merge(jobs::create_app(job_service))
+        .merge(jobs_router)
         .layer(TraceLayer::new_for_http());
 
     let addr = format!("{}:{}", cli.host, cli.port);

@@ -387,15 +387,16 @@ async fn set_network(
             "Sandbox not found",
         ));
     }
-    let mut patches = std::collections::BTreeMap::new();
-    patches.insert("config".to_string(), json!({"network": body}));
     match state
         .service
         .store
-        .update_sandbox(&p.organization_id, &id, &patches)
+        .update_sandbox_network(&p.organization_id, &id, &body)
         .await
     {
-        Ok(Some(row)) => ok(json!(row)),
+        Ok(()) => match state.service.get_sandbox(&p, &id).await {
+            Ok(row) => ok(json!(row)),
+            Err(e) => error(e),
+        },
         _ => error(ControlPlaneError::new(
             404,
             "not_found",
@@ -552,13 +553,13 @@ async fn expose_port(
         .get_sandbox(&p.organization_id, &id)
         .await
     {
-        Ok(Some(_)) => ok(json!({
+        Ok(_) => ok(json!({
             "sandbox_id": id,
             "port": port,
             "url": format!("http://localhost:{port}"),
             "headers": {},
         })),
-        Ok(None) => error(ControlPlaneError::new(
+        Err(e) if e.status == 404 => error(ControlPlaneError::new(
             404,
             "not_found",
             "Sandbox not found",
@@ -598,7 +599,7 @@ async fn list_snapshots(State(state): State<ApiState>, headers: HeaderMap) -> Re
     let rows = state
         .service
         .store
-        .list_sandboxes(&p.organization_id)
+        .list_sandboxes(&p.organization_id, None)
         .await
         .unwrap_or_default();
     ok(json!(rows.into_iter().filter(|r| r.backend == "daytona" || r.backend == "tensorlake")
@@ -641,7 +642,7 @@ async fn reconcile(
     let rows = state
         .service
         .store
-        .list_sandboxes(&p.organization_id)
+        .list_sandboxes(&p.organization_id, None)
         .await
         .unwrap_or_default();
     ok(
@@ -654,12 +655,7 @@ async fn list_quarantine(State(state): State<ApiState>, headers: HeaderMap) -> R
         Ok(p) => p,
         Err(e) => return e,
     };
-    match state
-        .service
-        .store
-        .list_quarantine(&p.organization_id)
-        .await
-    {
+    match state.service.list_quarantine(&p).await {
         Ok(v) => ok(json!(v)),
         Err(e) => error(e),
     }
@@ -674,14 +670,14 @@ async fn resolve_quarantine(
         Ok(p) => p,
         Err(e) => return e,
     };
+    let status = "resolved_dismissed";
     match state
         .service
-        .store
-        .resolve_quarantine(&p.organization_id, &id)
+        .resolve_quarantine(&p, &id, status, "operator dismissed via API")
         .await
     {
-        Ok(true) => ok(json!({"resolved": true, "id": id})),
-        Ok(false) => error(ControlPlaneError::new(
+        Ok(entry) => ok(entry),
+        Err(e) if e.status == 404 => error(ControlPlaneError::new(
             404,
             "not_found",
             "Quarantine entry not found",
@@ -942,7 +938,7 @@ async fn export_csv(
     let rows = state
         .service
         .store
-        .list_sandboxes(&p.organization_id)
+        .list_sandboxes(&p.organization_id, None)
         .await
         .unwrap_or_default();
     let mut csv = format!("id,organization_id,backend,status,created_at\n");
@@ -974,7 +970,7 @@ async fn lifecycle_overview(State(state): State<ApiState>, headers: HeaderMap) -
     let rows = state
         .service
         .store
-        .list_sandboxes(&p.organization_id)
+        .list_sandboxes(&p.organization_id, None)
         .await
         .unwrap_or_default();
     let mut counts = std::collections::BTreeMap::new();

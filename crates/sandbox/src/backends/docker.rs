@@ -1,6 +1,6 @@
 //! Docker sandbox backend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -17,23 +17,28 @@ use crate::types::{
     SnapshotKind,
 };
 
-const CAPS: BackendCapabilities = BackendCapabilities {
-    commands: true,
-    cpu_limits: true,
-    dockerfile: true,
-    sessions: true,
-    directory_transfer: true,
-    network_modes: BTreeSet::new(),
-    network_option_keys: BTreeSet::new(),
-    snapshot_kinds: BTreeSet::new(),
-    expose_port: true,
-    suspend_wake: false,
-    resource_usage: true,
-    image_based: true,
-    docker: false,
-};
-
-use std::collections::BTreeSet;
+fn caps() -> BackendCapabilities {
+    BackendCapabilities {
+        commands: true,
+        cpu_limits: true,
+        dockerfile: true,
+        sessions: true,
+        directory_transfer: true,
+        network_modes: BTreeSet::from([String::from("public"), String::from("none")]),
+        network_option_keys: BTreeSet::from([
+            String::from("network_mode"),
+            String::from("network"),
+            String::from("network_disabled"),
+            String::from("networking_config"),
+        ]),
+        snapshot_kinds: BTreeSet::new(),
+        expose_port: true,
+        suspend_wake: false,
+        resource_usage: true,
+        image_based: true,
+        docker: false,
+    }
+}
 
 #[derive(Default)]
 pub struct DockerClient {
@@ -65,7 +70,7 @@ impl DockerClient {
 #[async_trait]
 impl SandboxBackendClient for DockerClient {
     fn capabilities(&self) -> BackendCapabilities {
-        CAPS
+        caps()
     }
 
     fn backend_name(&self) -> &str {
