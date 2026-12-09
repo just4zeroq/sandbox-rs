@@ -1,0 +1,6 @@
+/target/
+/.workbuddy/
+.env
+.env.*
+*.log
+.DS_Store
