@@ -511,6 +511,15 @@ impl SandboxBackendSession for CloudSession {
         code: &str,
         language: &str,
     ) -> Result<SandboxResult, SandboxError> {
+        if let Some(languages) = self.client.semantics.code_languages() {
+            if !languages.contains(&language) {
+                return Err(
+                    constructors::feature("Novita execute_code supports Python only")
+                        .backend(self.client.semantics.as_str())
+                        .op("execute_code"),
+                );
+            }
+        }
         self.exec_request(&json!({"code": code, "language": language}))
             .await
     }
@@ -832,6 +841,18 @@ mod tests {
         assert!(e2b.expose_port && e2b.network_modes.is_empty());
         let tensorlake = provider_for("tensorlake").expect("tensorlake").caps;
         assert_eq!(tensorlake.snapshot_kinds.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn novita_only_runs_python_code() {
+        let error = session("novita")
+            .execute_code("print(1)", "javascript")
+            .await
+            .err()
+            .expect("non-python");
+        assert_eq!(error.code, ErrorCode::FeatureNotSupported);
+        assert_eq!(error.message, "Novita execute_code supports Python only");
+        assert_eq!(error.op.as_deref(), Some("execute_code"));
     }
 
     #[tokio::test]

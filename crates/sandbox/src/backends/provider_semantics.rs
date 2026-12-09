@@ -124,6 +124,15 @@ impl Provider {
         }
     }
 
+    /// Languages `execute_code` accepts. `None` means any interpreter is
+    /// passed through; Novita's SDK only runs Python.
+    pub fn code_languages(self) -> Option<&'static [&'static str]> {
+        match self {
+            Provider::Novita => Some(&["python", "python3"]),
+            _ => None,
+        }
+    }
+
     /// A port the provider reserves for its own control plane.
     pub fn reserved_port(self) -> Option<i32> {
         match self {
