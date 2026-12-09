@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod security;
 pub mod service;
 pub mod store;
+pub mod store_postgres;
 #[cfg(test)]
 pub mod test_support;
 pub mod webhooks;

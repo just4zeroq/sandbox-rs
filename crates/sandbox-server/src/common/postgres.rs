@@ -4,6 +4,10 @@
 //! state; the pool is always the caller's, so a deployment can open and close
 //! it on its own terms.
 
+// The store built on this plumbing is not reachable from the binary yet; the
+// PostgreSQL application entry point is the next port. Remove this once it is.
+#![allow(dead_code)]
+
 use sha2::{Digest, Sha256};
 use sqlx::Transaction;
 use sqlx::postgres::{PgPool, Postgres};
@@ -61,7 +65,7 @@ pub async fn apply_migrations(
         )));
     }
     let mut tx = transaction(pool).await?;
-    let mut connection: &mut sqlx::PgConnection = &mut tx;
+    let connection: &mut sqlx::PgConnection = &mut tx;
     let lock_key = journal_lock_key(journal);
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(lock_key)
