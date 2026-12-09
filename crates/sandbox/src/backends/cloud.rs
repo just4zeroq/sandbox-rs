@@ -288,8 +288,10 @@ impl CloudClient {
         if let Some(payload) = payload {
             req = req.json(payload);
         }
-        let response = req.send().await.map_err(|e| {
-            constructors::connection(format!("{} request failed: {e}", self.provider.name))
+        // The provider's exception text can carry credentials (a URL with
+        // userinfo, a token in a message). The reference never echoes it.
+        let response = req.send().await.map_err(|_| {
+            constructors::connection(format!("{} request failed", self.provider.name))
                 .backend(self.provider.name)
         })?;
         let status = response.status();
@@ -305,20 +307,16 @@ impl CloudClient {
         if body.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&body).map_err(|e| {
-            constructors::execution(format!("Invalid JSON from {}: {e}", self.provider.name))
+        serde_json::from_str(&body).map_err(|_| {
+            constructors::execution(format!("Invalid JSON from {}", self.provider.name))
         })
     }
 }
 
 fn classify_http_status(semantics: Provider, status: u16, body: &str, op: &str) -> SandboxError {
-    let message = format!(
-        "{} {} failed with HTTP {}: {}",
-        semantics.as_str(),
-        op,
-        status,
-        body
-    );
+    // `body` only decides the error class; it is never included in the
+    // message, matching the reference's redaction of provider exceptions.
+    let message = format!("{} {} failed with HTTP {}", semantics.as_str(), op, status);
     if status == 409 {
         // A conflict is a transport-level fact, not a provider error name;
         // the reference's classifiers do not override it either.
@@ -424,6 +422,7 @@ impl SandboxBackendClient for CloudClient {
                 .backend(self.semantics.as_str())
                 .op("resume"));
         }
+        provider_semantics::validate_resume_state(self.semantics, data)?;
         let sandbox_id = provider_semantics::state_id_key(self.semantics);
         let sandbox_id = data
             .get(sandbox_id)
@@ -862,5 +861,13 @@ mod tests {
         assert_eq!(error.code, ErrorCode::NotFound);
         let error = classify_http_status(Provider::Daytona, 409, "duplicate", "create");
         assert_eq!(error.code, ErrorCode::Conflict);
+        // Provider exception text is never echoed into the public error.
+        let error = classify_http_status(
+            Provider::Novita,
+            401,
+            "Bearer secret-token leaked by the provider",
+            "create",
+        );
+        assert!(!error.message.contains("secret-token"));
     }
 }

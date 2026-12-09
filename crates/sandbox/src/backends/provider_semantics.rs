@@ -347,6 +347,53 @@ pub fn state_id_key(provider: Provider) -> &'static str {
     }
 }
 
+/// The reference keeps only hostnames in state: userinfo and query strings
+/// can carry credentials, so a URL must never be echoed back into an error.
+pub fn is_hostname(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|part| {
+            !part.is_empty()
+                && part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && part.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// Reject session state the reference refuses before contacting the provider.
+/// The caller passes the raw map so a rejected value is never echoed.
+pub fn validate_resume_state(
+    provider: Provider,
+    data: &serde_json::Map<String, Value>,
+) -> Result<(), SandboxError> {
+    let reject = |message: &str| {
+        constructors::config(message)
+            .backend(provider.as_str())
+            .op("resume")
+    };
+    if let Some(domain) = data.get("domain").and_then(Value::as_str) {
+        if !is_hostname(domain) {
+            return Err(reject("Novita domain must be a hostname"));
+        }
+    }
+    let id = data
+        .get(state_id_key(provider))
+        .or_else(|| data.get("sandbox_id"))
+        .or_else(|| data.get("id"))
+        .and_then(Value::as_str);
+    if let Some(id) = id {
+        // An id is a single opaque token, never a path or a URL.
+        if id.is_empty()
+            || id.len() > 256
+            || id.chars().any(|c| {
+                c.is_whitespace() || c == '/' || c == '\\' || c == ':' || c == '@' || c == '?'
+            })
+        {
+            return Err(reject("Invalid sandbox id in session state"));
+        }
+    }
+    Ok(())
+}
+
 /// Reject configurations the reference's provider rejects before it sends a
 /// request. Each message is taken verbatim from the reference.
 pub fn validate_create(provider: Provider, config: &SandboxConfig) -> Result<(), SandboxError> {
@@ -418,16 +465,7 @@ pub fn validate_create(provider: Provider, config: &SandboxConfig) -> Result<(),
         }
         Provider::Novita => {
             if let Some(domain) = config.backend_options.get("domain") {
-                let valid = domain.as_str().is_some_and(|value| {
-                    !value.is_empty()
-                        && value.split('.').all(|part| {
-                            !part.is_empty()
-                                && part.starts_with(|c: char| c.is_ascii_alphanumeric())
-                                && part.ends_with(|c: char| c.is_ascii_alphanumeric())
-                                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                        })
-                });
-                if !valid {
+                if !domain.as_str().is_some_and(is_hostname) {
                     return Err(fail("Novita domain must be a hostname".into(), false));
                 }
             }
@@ -541,6 +579,30 @@ mod tests {
         assert!(Provider::GcpBatch.unsupported_create().is_some());
         assert!(Provider::E2B.unsupported_snapshot().is_some());
         assert!(Provider::Modal.unsupported_snapshot().is_none());
+    }
+
+    #[test]
+    fn resume_rejects_urls_and_path_traversal_without_echoing_them() {
+        for data in [
+            serde_json::json!({"sandbox_id": "../other"}),
+            serde_json::json!({"sandbox_id": "sb-test", "domain": "https://user:secret@example.test"}),
+        ] {
+            let map = data.as_object().expect("object");
+            let error = validate_resume_state(Provider::Novita, map)
+                .err()
+                .expect("rejected before request");
+            assert!(!error.message.contains("secret"), "{}", error.message);
+            assert!(!error.message.contains("../other"), "{}", error.message);
+        }
+        assert!(
+            validate_resume_state(
+                Provider::Novita,
+                serde_json::json!({"sandbox_id": "sb-test"})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
