@@ -19,6 +19,7 @@ pub mod reaper;
 pub mod reconciliation;
 pub mod resource_metrics;
 pub mod router;
+pub mod rows;
 pub mod runtime;
 pub mod security;
 pub mod service;

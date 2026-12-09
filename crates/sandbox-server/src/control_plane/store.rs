@@ -8,19 +8,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use chrono::Timelike;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::{SqliteConnection, SqlitePool, SqliteRow};
-use sqlx::{Column, Row, Sqlite, Transaction};
+use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::{Row, Sqlite, Transaction};
 // The trait is only needed so `begin_with` resolves; importing it anonymously
 // leaves the name `Connection` for the backend-neutral handle.
 use sqlx::Connection as _;
 
 use crate::authority::errors::{ControlPlaneError, PolicyDeniedError};
 use crate::control_plane::connections::Connection;
+use crate::control_plane::rows::StoredRow;
 use uuid::Uuid;
 use crate::authority::models::{Principal, Scope};
 use crate::control_plane::executions::{
@@ -1125,43 +1125,6 @@ pub fn ensure_parent(path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn sqlite_row_to_map(row: &SqliteRow) -> Map<String, Value> {
-    let mut map = Map::new();
-    for column in row.columns() {
-        let name = column.name();
-        if let Ok(value) = row.try_get::<Option<String>, _>(name) {
-            map.insert(
-                name.to_string(),
-                value.map(Value::String).unwrap_or(Value::Null),
-            );
-        } else if let Ok(value) = row.try_get::<Option<i64>, _>(name) {
-            map.insert(
-                name.to_string(),
-                value.map(|v| json!(v)).unwrap_or(Value::Null),
-            );
-        } else if let Ok(value) = row.try_get::<Option<f64>, _>(name) {
-            map.insert(
-                name.to_string(),
-                value.map(|v| json!(v)).unwrap_or(Value::Null),
-            );
-        }
-    }
-    map
-}
-
-/// One usage or lifecycle-ledger row as the shared cost rules expect it.
-fn cost_row(row: &SqliteRow) -> crate::control_plane::costs::CostRow {
-    crate::control_plane::costs::CostRow {
-        sandbox_id: row.get("sandbox_id"),
-        backend: row.get("backend"),
-        created_at: row.get("created_at"),
-        quantity: row.get::<String, _>("quantity"),
-        provider_cost_usd: row.get::<String, _>("provider_cost_usd"),
-        customer_cost_usd: row.get::<String, _>("customer_cost_usd"),
-    }
-}
-
 // -- Policies, alert configuration, retention ---------------------------------
 
 /// Keyword-only arguments of `set_policy`.
@@ -1406,7 +1369,7 @@ impl ControlPlaneStore {
                 "hourly_spend_usd": hourly,
                 "daily_spend_usd": daily,
             },
-            "denials": denials.iter().map(sqlite_row_to_map).collect::<Vec<_>>(),
+            "denials": denials.iter().map(|row| row.to_map()).collect::<Vec<_>>(),
         }))
     }
 
@@ -1622,7 +1585,7 @@ impl ControlPlaneStore {
         Ok((
             rows.iter()
                 .take(limit as usize)
-                .map(sqlite_row_to_map)
+                .map(|row| row.to_map())
                 .map(Value::Object)
                 .collect(),
             if has_more { Some(offset + limit) } else { None },
@@ -1795,7 +1758,7 @@ impl ControlPlaneStore {
             .iter()
             .take(limit as usize)
             .map(|row| {
-                let mut map = sqlite_row_to_map(row);
+                let mut map = row.to_map();
                 let details = map
                     .remove("details_json")
                     .and_then(|value| match value {
@@ -1855,7 +1818,7 @@ impl ControlPlaneStore {
             .into_iter()
             .map(|row| {
                 let backend: String = row.get("backend");
-                (backend, Value::Object(sqlite_row_to_map(&row)))
+                (backend, Value::Object(row.to_map()))
             })
             .collect())
     }
@@ -2992,7 +2955,7 @@ impl ControlPlaneStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(db)?;
-        Ok(row.map(|row| Value::Object(sqlite_row_to_map(&row))))
+        Ok(row.map(|row| Value::Object(row.to_map())))
     }
 
     /// Record or refresh an ambiguous or response-loss provider resource.
@@ -3061,7 +3024,7 @@ impl ControlPlaneStore {
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(Value::Object(sqlite_row_to_map(&row)))
+        Ok(Value::Object(row.to_map()))
     }
 
     pub async fn list_quarantined_resources(
@@ -3099,7 +3062,7 @@ impl ControlPlaneStore {
             .map_err(db)?;
         Ok(rows
             .iter()
-            .map(sqlite_row_to_map)
+            .map(|row| row.to_map())
             .map(Value::Object)
             .collect())
     }
@@ -3119,7 +3082,7 @@ impl ControlPlaneStore {
         let Some(row) = row else {
             return Err(not_found("quarantined resource not found"));
         };
-        Ok(Value::Object(sqlite_row_to_map(&row)))
+        Ok(Value::Object(row.to_map()))
     }
 
     /// Atomically claim a quarantined or stale-terminating entry before RPC.
@@ -3176,7 +3139,7 @@ impl ControlPlaneStore {
                 .await
                 .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(Value::Object(sqlite_row_to_map(&claimed)))
+        Ok(Value::Object(claimed.to_map()))
     }
 
     pub async fn release_quarantine_termination(
@@ -3277,7 +3240,7 @@ impl ControlPlaneStore {
                 .await
                 .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(Value::Object(sqlite_row_to_map(&updated)))
+        Ok(Value::Object(updated.to_map()))
     }
 }
 
@@ -3653,19 +3616,19 @@ impl ControlPlaneStore {
             &sandbox,
             &attempts
                 .iter()
-                .map(|row| Value::Object(sqlite_row_to_map(row)))
+                .map(|row| Value::Object(row.to_map()))
                 .collect::<Vec<_>>(),
             &executions
                 .iter()
-                .map(|row| Value::Object(sqlite_row_to_map(row)))
+                .map(|row| Value::Object(row.to_map()))
                 .collect::<Vec<_>>(),
             cost.as_ref()
-                .map(sqlite_row_to_map)
+                .map(|row| row.to_map())
                 .map(Value::Object)
                 .as_ref(),
             &observations
                 .iter()
-                .map(|row| Value::Object(sqlite_row_to_map(row)))
+                .map(|row| Value::Object(row.to_map()))
                 .collect::<Vec<_>>(),
         ))
     }
@@ -3708,7 +3671,7 @@ impl ControlPlaneStore {
         let Some(row) = row else {
             return Err(db(inserted.err().unwrap_or(sqlx::Error::RowNotFound)));
         };
-        let map = sqlite_row_to_map(&row);
+        let map = row.to_map();
         let replay = replay_claimed_execution(&map, request_fingerprint)?;
         Ok((row.get::<String, _>("id"), Some(replay)))
     }
@@ -3817,7 +3780,7 @@ impl ControlPlaneStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(db)?;
-        let map = row.as_ref().map(|row| sqlite_row_to_map(row));
+        let map = row.as_ref().map(|row| row.to_map());
         replay_cached_execution(map.as_ref(), fingerprint, agent)
     }
 
@@ -3947,7 +3910,7 @@ impl ControlPlaneStore {
         let rows = statement.fetch_all(&self.pool).await.map_err(db)?;
         let mut runs = Vec::with_capacity(rows.len());
         for row in &rows {
-            let mut map = sqlite_row_to_map(row);
+            let mut map = row.to_map();
             if let Some(Value::String(text)) = map.get("usage_json").cloned() {
                 map.insert(
                     "usage".into(),
@@ -4099,11 +4062,11 @@ impl ControlPlaneStore {
         .map_err(db)?;
         let usage = usage_rows
             .iter()
-            .map(cost_row)
+            .map(|row| row.cost_row())
             .collect::<Vec<crate::control_plane::costs::CostRow>>();
         let lifecycle = lifecycle_rows
             .iter()
-            .map(cost_row)
+            .map(|row| row.cost_row())
             .collect::<Vec<crate::control_plane::costs::CostRow>>();
         Ok(crate::control_plane::costs::summarize_cost_rows(
             &usage, &lifecycle, group_by, start_at, end_at,
@@ -4210,7 +4173,7 @@ impl ControlPlaneStore {
         let items = rows
             .iter()
             .take(limit as usize)
-            .map(|row| Value::Object(sqlite_row_to_map(row)))
+            .map(|row| Value::Object(row.to_map()))
             .collect();
         Ok((
             columns.iter().map(|value| value.to_string()).collect(),
@@ -4427,7 +4390,7 @@ impl ControlPlaneStore {
             .await
             .map_err(db)?;
             if result.rows_affected() == 1 {
-                let mut map = sqlite_row_to_map(row);
+                let mut map = row.to_map();
                 map.insert(
                     "attempt_count".into(),
                     json!(row.get::<i64, _>("attempt_count") + 1),
@@ -4500,7 +4463,7 @@ impl ControlPlaneStore {
             .map_err(db)?;
         Ok(rows
             .iter()
-            .map(sqlite_row_to_map)
+            .map(|row| row.to_map())
             .map(Value::Object)
             .collect())
     }
