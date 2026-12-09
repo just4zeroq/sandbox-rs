@@ -878,7 +878,7 @@ async fn lock(
 }
 
 /// The signed 64-bit advisory-lock key for `(namespace, organization, id)`.
-fn lock_key(namespace: &str, organization_id: &str, sandbox_id: &str) -> i64 {
+pub(crate) fn lock_key(namespace: &str, organization_id: &str, sandbox_id: &str) -> i64 {
     let mut digest = Sha256::new();
     digest.update(namespace.as_bytes());
     digest.update([0]);
@@ -1046,7 +1046,7 @@ fn key_from_row(row: &PgRow, organization_id: &str) -> IssuedAPIKey {
     }
 }
 
-fn authority_error(err: PostgresError) -> crate::authority::errors::ControlPlaneError {
+pub(crate) fn authority_error(err: PostgresError) -> crate::authority::errors::ControlPlaneError {
     match err {
         PostgresError::Database(err) => {
             crate::authority::errors::ControlPlaneError::new(500, "database", err.to_string())
@@ -1250,7 +1250,7 @@ const ACCRUABLE_SANDBOXES_BY_TENANT: &str = r#"
 "#;
 
 /// The suffix the reference appends to an unimplemented store operation.
-fn not_ported(what: &str) -> ControlPlaneError {
+pub(crate) fn not_ported(what: &str) -> ControlPlaneError {
     ControlPlaneError::new(
         501,
         "not_implemented",
@@ -1258,7 +1258,7 @@ fn not_ported(what: &str) -> ControlPlaneError {
     )
 }
 
-fn store_error(error: sqlx::Error) -> ControlPlaneError {
+pub(crate) fn store_error(error: sqlx::Error) -> ControlPlaneError {
     crate::control_plane::store::db(error)
 }
 
@@ -1367,7 +1367,7 @@ impl PostgresSandboxRecordStore {
     }
 
     /// Tombstone the descriptor in the transition's own transaction.
-    async fn invalidate_attachment(
+    pub(crate) async fn invalidate_attachment(
         &self,
         connection: &mut PgConnection,
         sandbox_id: &str,
@@ -1393,7 +1393,7 @@ impl PostgresSandboxRecordStore {
     }
 
     /// Load one record, tenant-scoped when an organization is given.
-    async fn load(
+    pub(crate) async fn load(
         &self,
         connection: &mut PgConnection,
         sandbox_id: &str,
@@ -1477,7 +1477,7 @@ impl PostgresSandboxRecordStore {
 }
 
 /// The signed 64-bit advisory-lock key for one organization's policy checks.
-fn policy_lock_key(organization_id: &str) -> i64 {
+pub(crate) fn policy_lock_key(organization_id: &str) -> i64 {
     let mut digest = Sha256::new();
     digest.update(b"policy");
     digest.update([0]);
@@ -1578,6 +1578,7 @@ impl SandboxRecordStore for PostgresSandboxRecordStore {
             }
         }
         let mut claimed = false;
+        let mut record: Option<SandboxRecord> = None;
         if denied.is_none() {
             // A concurrent claim of this key blocks here until the other
             // transaction ends, then inserts nothing; the read below runs in a
@@ -1654,16 +1655,20 @@ impl SandboxRecordStore for PostgresSandboxRecordStore {
                 }
                 sandbox_id = existing.get("id");
             }
+            record = Some(
+                self.load(&mut tx, &sandbox_id, Some(organization_id))
+                    .await?,
+            );
         }
-        let record = self
-            .load(&mut tx, &sandbox_id, Some(organization_id))
-            .await?;
         tx.commit().await.map_err(store_error)?;
         if let Some(denied) = denied {
             // Raised after the transaction, so the denial record is kept.
             return Err(policy_denied(denied));
         }
-        Ok((record, claimed))
+        Ok((
+            record.expect("a creation that was not denied loaded its row"),
+            claimed,
+        ))
     }
 
     async fn find_idempotent_sandbox(
@@ -2983,7 +2988,7 @@ fn pg_flag(row: &PgRow, column: &str) -> bool {
 }
 
 /// Decode a sandbox row, including the two correlated name columns.
-fn sandbox_from_pg_row(row: &PgRow) -> SandboxRecord {
+pub(crate) fn sandbox_from_pg_row(row: &PgRow) -> SandboxRecord {
     SandboxRecord {
         id: pg_text(row, "id"),
         organization_id: pg_text(row, "organization_id"),

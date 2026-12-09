@@ -13,6 +13,7 @@ pub mod interfaces;
 pub mod labels;
 pub mod models;
 pub mod policy;
+pub mod postgres_store;
 pub mod provenance;
 pub mod provider_ops;
 pub mod reaper;

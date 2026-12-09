@@ -167,7 +167,7 @@ fn write_json_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-fn digest(pepper: &[u8], secret: &str) -> String {
+pub(crate) fn digest(pepper: &[u8], secret: &str) -> String {
     let mut mac = HmacSha256::new_from_slice(pepper).expect("HMAC accepts any key length");
     mac.update(secret.as_bytes());
     hex::encode(mac.finalize().into_bytes())
@@ -1948,7 +1948,7 @@ trait Pipe: Sized {
 }
 impl<T> Pipe for T {}
 
-const LIFECYCLE_ISSUE_TYPES: [&str; 5] = [
+pub(crate) const LIFECYCLE_ISSUE_TYPES: [&str; 5] = [
     "unexpected_exit",
     "stale_observation",
     "failed_cleanup",
@@ -1956,7 +1956,10 @@ const LIFECYCLE_ISSUE_TYPES: [&str; 5] = [
     "resource_hold",
 ];
 
-fn classify_lifecycle_issues(record: &SandboxRecord, stale_before: Option<&str>) -> Vec<String> {
+pub(crate) fn classify_lifecycle_issues(
+    record: &SandboxRecord,
+    stale_before: Option<&str>,
+) -> Vec<String> {
     let mut issues = Vec::new();
     if (record.running_at.is_some() || record.last_provider_observed_at.is_some())
         && matches!(
@@ -2015,7 +2018,7 @@ fn redacted_error_summary(record: &SandboxRecord) -> Option<String> {
     )
 }
 
-fn lifecycle_issue_item(
+pub(crate) fn lifecycle_issue_item(
     record: &SandboxRecord,
     issues: &[String],
     selected: Option<&str>,
