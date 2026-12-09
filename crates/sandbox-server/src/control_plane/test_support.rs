@@ -57,7 +57,10 @@ impl FakeRuntime {
 }
 
 fn unsupported(op: &str) -> SandboxError {
-    SandboxError::with_kind(ErrorKind::FeatureNotSupported, format!("{op} is not supported."))
+    SandboxError::with_kind(
+        ErrorKind::FeatureNotSupported,
+        format!("{op} is not supported."),
+    )
 }
 
 #[async_trait]
@@ -161,10 +164,7 @@ impl SandboxRuntime for FakeRuntime {
     }
 
     fn session_state(&self) -> Result<SandboxSessionState, SandboxError> {
-        Ok(SandboxSessionState::new(
-            self.backend.clone(),
-            Map::new(),
-        ))
+        Ok(SandboxSessionState::new(self.backend.clone(), Map::new()))
     }
 }
 
@@ -248,16 +248,15 @@ impl FakeFactory {
                     .lock()
                     .expect("live")
                     .retain(|value| value != &resource_id);
-                Err(SandboxError::with_kind(
-                    ErrorKind::Timeout,
-                    "provider said secret=do-not-leak",
+                Err(
+                    SandboxError::with_kind(ErrorKind::Timeout, "provider said secret=do-not-leak")
+                        .backend(backend)
+                        .op("create")
+                        .context("cleanup_status", "deleted")
+                        .context("provider_resource_id", resource_id)
+                        .context("credential", "do-not-leak")
+                        .outcome(ErrorOutcome::Failed),
                 )
-                .backend(backend)
-                .op("create")
-                .context("cleanup_status", "deleted")
-                .context("provider_resource_id", resource_id)
-                .context("credential", "do-not-leak")
-                .outcome(ErrorOutcome::Failed))
             }
             other => {
                 let provider_resource_id = match &other {
@@ -396,4 +395,3 @@ pub fn column_text(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<String
     use sqlx::Row;
     row.try_get::<Option<String>, _>(column).ok().flatten()
 }
-

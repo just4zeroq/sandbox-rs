@@ -26,8 +26,8 @@ use serde_json::Value;
 
 use crate::control_plane::accounting::Accounting;
 use crate::control_plane::attachments::{
-    AttachmentDescriptor, AttachmentError, AttachmentRecord, AttachmentRepository, SandboxAuthority,
-    StoredBinding,
+    AttachmentDescriptor, AttachmentError, AttachmentRecord, AttachmentRepository,
+    SandboxAuthority, StoredBinding,
 };
 use crate::control_plane::connections::{Connection, OwnedConnection};
 use crate::control_plane::models::{
@@ -794,8 +794,14 @@ impl AttachmentStorage for AttachmentRepository {
         sandbox_id: &str,
         expected_generation: Option<i64>,
     ) -> std::result::Result<bool, AttachmentError> {
-        AttachmentRepository::invalidate(self, connection, organization_id, sandbox_id, expected_generation)
-            .await
+        AttachmentRepository::invalidate(
+            self,
+            connection,
+            organization_id,
+            sandbox_id,
+            expected_generation,
+        )
+        .await
     }
 
     async fn load_binding(

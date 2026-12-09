@@ -23,7 +23,6 @@
 
 #![allow(dead_code)] // the PostgreSQL half stays unreachable until that store lands
 
-
 use std::fmt;
 
 use sqlx::pool::PoolConnection;

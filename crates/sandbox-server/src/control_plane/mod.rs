@@ -3,8 +3,8 @@
 pub mod accounting;
 pub mod agent_usage;
 pub mod api;
-pub mod cli;
 pub mod attachments;
+pub mod cli;
 pub mod connections;
 pub mod costs;
 pub mod errors;

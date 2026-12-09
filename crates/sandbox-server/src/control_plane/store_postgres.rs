@@ -12,9 +12,8 @@
 //! ordering is what makes those comparisons correct whatever the database's
 //! locale.
 
-// The sandbox-record half is the next port; until the PostgreSQL application
-// entry point exists nothing here is reachable from the binary. Remove this
-// once `create_postgres_app` is wired up.
+// Parity surface: the backend keeps the reference's full method set even
+// where the binary does not call every accessor yet.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -3228,8 +3227,6 @@ mod tests {
 /// that matters.
 #[cfg(test)]
 mod postgres_tests {
-    use sqlx::postgres::PgPoolOptions;
-
     use std::collections::BTreeMap;
 
     use serde_json::json;
@@ -3239,21 +3236,15 @@ mod postgres_tests {
         PostgresAttachmentRepository, PostgresSandboxRecordStore, SANDBOX_JOURNAL,
         apply_migrations,
     };
+    use crate::common::postgres::test_support::{TestDatabase, test_database};
     use crate::control_plane::interfaces::SandboxRecordStore;
     use crate::control_plane::store::creation_fingerprint_payload;
 
-    /// These tests recreate the same tables, so they run one at a time.
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn pool() -> Option<(sqlx::PgPool, tokio::sync::MutexGuard<'static, ()>)> {
-        let url = std::env::var("SANDBOX_TEST_DATABASE_URL").ok()?;
-        let guard = TEST_LOCK.lock().await;
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .expect("connect to the test database");
-        Some((pool, guard))
+    /// The test database is shared with the other PostgreSQL suites, so each
+    /// test starts from an empty schema and holds the lock until it ends.
+    async fn pool() -> Option<(sqlx::PgPool, TestDatabase)> {
+        let database = test_database().await?;
+        Some((database.pool.clone(), database))
     }
 
     async fn repository(pool: &sqlx::PgPool) -> PostgresAttachmentRepository {

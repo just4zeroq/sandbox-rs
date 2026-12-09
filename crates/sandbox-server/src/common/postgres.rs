@@ -4,8 +4,8 @@
 //! state; the pool is always the caller's, so a deployment can open and close
 //! it on its own terms.
 
-// The store built on this plumbing is not reachable from the binary yet; the
-// PostgreSQL application entry point is the next port. Remove this once it is.
+// Some of this is plumbing the sandbox store does not reach; the jobs store
+// will.
 #![allow(dead_code)]
 
 use sha2::{Digest, Sha256};
@@ -113,6 +113,49 @@ fn journal_lock_key(journal: &str) -> i64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     i64::from_be_bytes(bytes)
+}
+
+/// One disposable database shared by every PostgreSQL test module.
+///
+/// All of them reshape the same `public` schema, so a lock per module would
+/// let one module drop tables another is still reading. They take this one
+/// lock instead, and each test starts from an empty schema.
+#[cfg(test)]
+pub mod test_support {
+    use sqlx::PgPool;
+    use sqlx::postgres::PgPoolOptions;
+
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A pooled connection plus the lock that keeps the schema to itself.
+    pub struct TestDatabase {
+        pub pool: PgPool,
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    /// `None` when no test database is configured, so the suite skips these
+    /// instead of failing on a machine without PostgreSQL.
+    pub async fn test_database() -> Option<TestDatabase> {
+        let url = std::env::var("SANDBOX_TEST_DATABASE_URL").ok()?;
+        let guard = TEST_LOCK.lock().await;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to the test database");
+        sqlx::query("DROP SCHEMA IF EXISTS public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop the schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("recreate the schema");
+        Some(TestDatabase {
+            pool,
+            _guard: guard,
+        })
+    }
 }
 
 #[cfg(test)]

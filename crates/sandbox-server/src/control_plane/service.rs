@@ -61,7 +61,9 @@ use crate::control_plane::resource_metrics::{
     Clock, ResourceMonitor, ResourceSampler, STALE_SECONDS, SampleSink, TargetList,
 };
 use crate::control_plane::router::{BackendRouter, PlacementDecision, PlacementRequest};
-use crate::control_plane::runtime::{AgentOptions, RuntimeFactory, SandboxRuntime, sdk_runtime_factory};
+use crate::control_plane::runtime::{
+    AgentOptions, RuntimeFactory, SandboxRuntime, sdk_runtime_factory,
+};
 use crate::control_plane::security::redact_payload;
 use crate::control_plane::store::{AlertUpdate, PolicyUpdate, PublishHook, RetentionUpdate};
 use crate::control_plane::webhooks::{
@@ -93,8 +95,12 @@ pub const SANDBOX_CONFIG_FIELDS: &[&str] = &[
 /// Backends whose exposed-port request header is the service's own provider key.
 pub const PROVIDER_KEY_PORT_BACKENDS: &[&str] = &["tensorlake"];
 /// Header names that carry an account credential rather than a per-port token.
-pub const ACCOUNT_CREDENTIAL_HEADERS: &[&str] =
-    &["authorization", "proxy-authorization", "cookie", "x-api-key"];
+pub const ACCOUNT_CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+];
 
 /// An idle timeout must comfortably exceed the in-flight heartbeat.
 pub const MIN_IDLE_TIMEOUT_SECS: i64 = 60;
@@ -105,7 +111,11 @@ const LOCAL_BACKENDS: &[&str] = &["docker", "local", "ray", "safehouse", "monty"
 
 /// Webhook delivery sender: `(url, payload, headers) -> (status, error)`.
 pub type WebhookSender = Arc<
-    dyn Fn(String, Vec<u8>, BTreeMap<String, String>) -> BoxFuture<'static, (Option<i64>, Option<String>)>
+    dyn Fn(
+            String,
+            Vec<u8>,
+            BTreeMap<String, String>,
+        ) -> BoxFuture<'static, (Option<i64>, Option<String>)>
         + Send
         + Sync,
 >;
@@ -146,8 +156,12 @@ pub fn provider_failure(error: SandboxError) -> ControlPlaneError {
         _ => 502,
     };
     let payload = provider_error_payload(&error);
-    ControlPlaneError::new(status, error.code.as_str().to_string(), error.message.clone())
-        .with_details(payload)
+    ControlPlaneError::new(
+        status,
+        error.code.as_str().to_string(),
+        error.message.clone(),
+    )
+    .with_details(payload)
 }
 
 /// `Decimal(str(value))`
@@ -273,7 +287,10 @@ impl RuntimeCall<'_> {
         }
     }
 
-    async fn invoke(&self, runtime: &Arc<dyn SandboxRuntime>) -> Result<RuntimeOutcome, SandboxError> {
+    async fn invoke(
+        &self,
+        runtime: &Arc<dyn SandboxRuntime>,
+    ) -> Result<RuntimeOutcome, SandboxError> {
         match self {
             Self::ListFiles(path) => runtime.list_files(path).await.map(RuntimeOutcome::Files),
             Self::ReadFile(path) => runtime.read_file(path).await.map(RuntimeOutcome::Bytes),
@@ -281,16 +298,10 @@ impl RuntimeCall<'_> {
                 .write_file(path, content)
                 .await
                 .map(|()| RuntimeOutcome::Unit),
-            Self::Snapshot(kind) => runtime
-                .snapshot(*kind)
-                .await
-                .map(RuntimeOutcome::Snapshot),
+            Self::Snapshot(kind) => runtime.snapshot(*kind).await.map(RuntimeOutcome::Snapshot),
             Self::Suspend => runtime.suspend().await.map(|()| RuntimeOutcome::Unit),
             Self::Wake => runtime.wake().await.map(|()| RuntimeOutcome::Unit),
-            Self::ExposePort(port) => runtime
-                .expose_port(*port)
-                .await
-                .map(RuntimeOutcome::Port),
+            Self::ExposePort(port) => runtime.expose_port(*port).await.map(RuntimeOutcome::Port),
         }
     }
 }
@@ -437,7 +448,10 @@ impl ControlPlaneService {
                 .filter(|name| !job_only.contains(**name))
                 .map(|name| (*name).to_string())
                 .collect(),
-            Some(names) => names.iter().map(|name| name.trim().to_lowercase()).collect(),
+            Some(names) => names
+                .iter()
+                .map(|name| name.trim().to_lowercase())
+                .collect(),
         };
         let offending: Vec<&String> = allowed_backends.intersection(&job_only).collect();
         if !offending.is_empty() {
@@ -463,9 +477,7 @@ impl ControlPlaneService {
             return Err(invalid("reconciliation_batch_limit must be positive"));
         }
         if options.reconciliation_backoff_base_secs <= 0.0 {
-            return Err(invalid(
-                "reconciliation_backoff_base_secs must be positive",
-            ));
+            return Err(invalid("reconciliation_backoff_base_secs must be positive"));
         }
         if options.reconciliation_backoff_max_secs < options.reconciliation_backoff_base_secs {
             return Err(invalid("reconciliation_backoff_max_secs must be >= base"));
@@ -584,7 +596,11 @@ impl ControlPlaneService {
         }
     }
 
-    fn require_any(&self, principal: &Principal, scopes: &[Scope]) -> Result<(), ControlPlaneError> {
+    fn require_any(
+        &self,
+        principal: &Principal,
+        scopes: &[Scope],
+    ) -> Result<(), ControlPlaneError> {
         if scopes.iter().any(|scope| principal.allows(scope.clone())) {
             Ok(())
         } else {
@@ -609,12 +625,7 @@ impl ControlPlaneService {
             .unwrap_or_default();
         let key = self
             .store
-            .issue_api_key(
-                organization_id,
-                "Initial key",
-                &["*".to_string()],
-                None,
-            )
+            .issue_api_key(organization_id, "Initial key", &["*".to_string()], None)
             .await?;
         Ok((organization, key))
     }
@@ -637,7 +648,8 @@ impl ControlPlaneService {
         expires_at: Option<&str>,
     ) -> Result<Value, ControlPlaneError> {
         self.require(principal, Scope::KeysWrite)?;
-        let mut requested: Vec<String> = scopes.iter().map(|item| item.trim().to_string()).collect();
+        let mut requested: Vec<String> =
+            scopes.iter().map(|item| item.trim().to_string()).collect();
         requested.sort();
         requested.dedup();
         if !principal.scopes.contains(&Scope::Wildcard) {
@@ -669,10 +681,16 @@ impl ControlPlaneService {
         config: &Value,
         placement: Option<&Value>,
     ) -> Result<PlacementDecision, ControlPlaneError> {
-        if config.get("snapshot_id").is_some_and(|value| !value.is_null()) {
+        if config
+            .get("snapshot_id")
+            .is_some_and(|value| !value.is_null())
+        {
             return Err(invalid("snapshot_id requires an explicit backend"));
         }
-        let opts = placement.and_then(Value::as_object).cloned().unwrap_or_default();
+        let opts = placement
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         let mut network_mode = String::new();
         let mut network_domains: Vec<String> = Vec::new();
         let mut network_cidrs: Vec<String> = Vec::new();
@@ -712,7 +730,10 @@ impl ControlPlaneService {
             .map(String::from);
         let mut gpu_count = opts.get("gpu_count").and_then(Value::as_i64).unwrap_or(0);
         if gpu_class.is_none()
-            && let Some(text) = gpu.and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+            && let Some(text) = gpu
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
         {
             let mut parts = text.splitn(2, ':');
             gpu_class = parts.next().map(|part| part.trim().to_string());
@@ -736,15 +757,16 @@ impl ControlPlaneService {
             network_domains,
             network_cidrs,
             requires_dockerfile: truthy(opts.get("requires_dockerfile"))
-                || config.get("dockerfile").is_some_and(|value| !value.is_null()),
+                || config
+                    .get("dockerfile")
+                    .is_some_and(|value| !value.is_null()),
             requires_expose_port: truthy(opts.get("requires_expose_port")),
             requires_suspend_wake: truthy(opts.get("requires_suspend_wake")),
             requires_snapshots: truthy(opts.get("requires_snapshots")),
             requires_commands: truthy(opts.get("requires_commands"))
                 || config.get("preset").is_some_and(|value| !value.is_null())
                 || config.get("git_repo").is_some_and(|value| !value.is_null()),
-            requires_docker: truthy(opts.get("requires_docker"))
-                || truthy(config.get("docker")),
+            requires_docker: truthy(opts.get("requires_docker")) || truthy(config.get("docker")),
             preferred_backends: string_list(opts.get("preferred_backends")),
             excluded_backends: string_list(opts.get("excluded_backends")),
             strategy: opts
@@ -857,10 +879,11 @@ impl ControlPlaneService {
             if !network.is_object() {
                 return Err(invalid("network must be a NetworkPolicy"));
             }
-            if config.get("allow_internet").is_some_and(|value| !value.is_null()) {
-                return Err(invalid(
-                    "Pass either network or allow_internet, not both",
-                ));
+            if config
+                .get("allow_internet")
+                .is_some_and(|value| !value.is_null())
+            {
+                return Err(invalid("Pass either network or allow_internet, not both"));
             }
         }
         let request_config = config.clone();
@@ -896,7 +919,10 @@ impl ControlPlaneService {
             request_payload.insert("labels".into(), json!(labels));
         }
         if auto_route && placement.is_some_and(|value| !value.is_null()) {
-            request_payload.insert("placement".into(), placement.cloned().unwrap_or(Value::Null));
+            request_payload.insert(
+                "placement".into(),
+                placement.cloned().unwrap_or(Value::Null),
+            );
         }
         let request_payload = Value::Object(request_payload);
 
@@ -999,19 +1025,20 @@ impl ControlPlaneService {
         let mut runtime_verified = false;
         let mut binding: Option<Arc<ProviderBinding>> = None;
         let mut publication: Option<AttachmentRecord> = None;
-        let attempt = self.provision_inner(
-            principal,
-            sandbox_id,
-            chosen,
-            config,
-            labels,
-            state,
-            &mut runtime,
-            &mut runtime_verified,
-            &mut binding,
-            &mut publication,
-        )
-        .await;
+        let attempt = self
+            .provision_inner(
+                principal,
+                sandbox_id,
+                chosen,
+                config,
+                labels,
+                state,
+                &mut runtime,
+                &mut runtime_verified,
+                &mut binding,
+                &mut publication,
+            )
+            .await;
         if let Err(failure) = attempt {
             let mut error = failure.control;
             let retryable = failure.retryable;
@@ -1025,10 +1052,8 @@ impl ControlPlaneService {
                     .lock()
                     .expect("runtime registry")
                     .insert(sandbox_id.to_string(), Arc::clone(handle));
-                let mut created = SandboxError::with_kind(
-                    ErrorKind::Creation,
-                    "Runtime publication failed.",
-                );
+                let mut created =
+                    SandboxError::with_kind(ErrorKind::Creation, "Runtime publication failed.");
                 created.backend = Some(chosen.to_string());
                 created.op = Some("create".into());
                 created.outcome = ErrorOutcome::Unknown;
@@ -1038,7 +1063,9 @@ impl ControlPlaneService {
                         .context
                         .insert("provider_resource_id".into(), json!(resource));
                 }
-                created.context.insert("cleanup_status".into(), json!("unknown"));
+                created
+                    .context
+                    .insert("cleanup_status".into(), json!("unknown"));
                 error = provider_failure(created);
             }
             let completed_at = self.now_iso();
@@ -1165,7 +1192,11 @@ impl ControlPlaneService {
         let tenant_label = reconciler
             .as_ref()
             .and_then(|value| value.tenant_label().map(String::from))
-            .or_else(|| terminator.as_ref().map(|value| value.tenant_label().to_string()));
+            .or_else(|| {
+                terminator
+                    .as_ref()
+                    .map(|value| value.tenant_label().to_string())
+            });
         let provenance_tag = match (&self.provenance_key, &state.incarnation_id) {
             (Some(key), Some(incarnation)) => Some(
                 sign_provenance(
@@ -1335,10 +1366,7 @@ impl ControlPlaneService {
     }
 
     /// Count an operation as use of the sandbox for as long as it runs.
-    async fn begin_activity(
-        &self,
-        sandbox_id: &str,
-    ) -> Result<ActivityGuard, ControlPlaneError> {
+    async fn begin_activity(&self, sandbox_id: &str) -> Result<ActivityGuard, ControlPlaneError> {
         {
             let mut active = self.active_operations.lock().expect("active operations");
             *active.entry(sandbox_id.to_string()).or_insert(0) += 1;
@@ -1414,11 +1442,15 @@ impl ControlPlaneService {
             .iter()
             .filter(|binding| {
                 binding.backend == backend
-                    && binding.organization_ids.contains(&principal.organization_id)
+                    && binding
+                        .organization_ids
+                        .contains(&principal.organization_id)
             })
             .collect();
         if candidates.len() != 1 {
-            return Err(unsupported("A unique provider account binding is required."));
+            return Err(unsupported(
+                "A unique provider account binding is required.",
+            ));
         }
         let selected = candidates[0];
         let descriptor = AttachmentDescriptor::new(
@@ -1460,11 +1492,7 @@ impl ControlPlaneService {
         }
         let binding = self
             .binding_registry
-            .resolve(
-                organization_id,
-                &descriptor,
-                Some(connection.reborrow()),
-            )
+            .resolve(organization_id, &descriptor, Some(connection.reborrow()))
             .await?;
         if current != local.0
             || !Arc::ptr_eq(&binding, &local.1)
@@ -1552,10 +1580,10 @@ impl ControlPlaneService {
                 {
                     previous.release_transport(None, false);
                 }
-                attachments
-                    .lock()
-                    .expect("attachment registry")
-                    .insert(sandbox_id_owned.clone(), (attachment.clone(), Arc::clone(binding)));
+                attachments.lock().expect("attachment registry").insert(
+                    sandbox_id_owned.clone(),
+                    (attachment.clone(), Arc::clone(binding)),
+                );
                 installed_slot
                     .lock()
                     .expect("installed")
@@ -1653,12 +1681,13 @@ impl ControlPlaneService {
             let runtime = self
                 .resolve_runtime(principal, sandbox_id, "sandboxes:execute")
                 .await?;
-            runtime
-                .set_network(policy)
-                .await
-                .map_err(|error| {
-                    provider_failure(normalize_provider_error(error, &record.backend, "set_network"))
-                })?;
+            runtime.set_network(policy).await.map_err(|error| {
+                provider_failure(normalize_provider_error(
+                    error,
+                    &record.backend,
+                    "set_network",
+                ))
+            })?;
             let network = serde_json::to_value(policy).unwrap_or(Value::Null);
             self.store
                 .update_sandbox_network(&principal.organization_id, sandbox_id, &network)
@@ -1752,7 +1781,14 @@ impl ControlPlaneService {
             };
             let elapsed = started.elapsed().as_secs_f64();
             let usage = self
-                .record_usage(principal, &record, &runtime, Some(&execution_id), &request_id, elapsed)
+                .record_usage(
+                    principal,
+                    &record,
+                    &runtime,
+                    Some(&execution_id),
+                    &request_id,
+                    elapsed,
+                )
                 .await?;
             match result {
                 Ok(result) => {
@@ -1763,7 +1799,9 @@ impl ControlPlaneService {
                         "exit_code": result.exit_code,
                         "usage": usage,
                     });
-                    self.store.finish_execution(&execution_id, &response, None).await?;
+                    self.store
+                        .finish_execution(&execution_id, &response, None)
+                        .await?;
                     Ok(response)
                 }
                 Err(error) => {
@@ -1796,14 +1834,8 @@ impl ControlPlaneService {
         request_id: Option<&str>,
     ) -> Result<Value, ControlPlaneError> {
         self.require(principal, Scope::SandboxesExecute)?;
-        if ![
-            "claude-code",
-            "opencode",
-            "grok",
-            "codex",
-            "antigravity",
-        ]
-        .contains(&options.harness.as_str())
+        if !["claude-code", "opencode", "grok", "codex", "antigravity"]
+            .contains(&options.harness.as_str())
         {
             return Err(invalid("unsupported agent harness"));
         }
@@ -1890,7 +1922,14 @@ impl ControlPlaneService {
             let result = runtime.run_agent(prompt, options).await;
             let elapsed = started.elapsed().as_secs_f64();
             let usage = self
-                .record_usage(principal, &record, &runtime, Some(&execution_id), &request_id, elapsed)
+                .record_usage(
+                    principal,
+                    &record,
+                    &runtime,
+                    Some(&execution_id),
+                    &request_id,
+                    elapsed,
+                )
                 .await?;
             match result {
                 Ok(result) => {
@@ -1910,11 +1949,7 @@ impl ControlPlaneService {
                         "agent_usage": Value::Object(agent_usage),
                     });
                     self.store
-                        .finish_execution(
-                            &execution_id,
-                            &response,
-                            response.get("agent_usage"),
-                        )
+                        .finish_execution(&execution_id, &response, response.get("agent_usage"))
                         .await?;
                     Ok(visible(response))
                 }
@@ -1966,7 +2001,9 @@ impl ControlPlaneService {
             let runtime = {
                 let lock = self.lifecycle_lock(sandbox_id);
                 let guard = lock.lock().await;
-                let resolved = self.resolve_runtime(principal, sandbox_id, scope.as_str()).await;
+                let resolved = self
+                    .resolve_runtime(principal, sandbox_id, scope.as_str())
+                    .await;
                 drop(guard);
                 resolved?
             };
@@ -2029,8 +2066,14 @@ impl ControlPlaneService {
         };
         let name = posix_basename(path);
         for entry in entries {
-            let is_dir = entry.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
-            let entry_path = entry.get("path").and_then(Value::as_str).unwrap_or_default();
+            let is_dir = entry
+                .get("is_dir")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let entry_path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if !is_dir && posix_basename(entry_path) == name {
                 return Ok(entry.get("size").and_then(Value::as_i64));
             }
@@ -2138,9 +2181,10 @@ impl ControlPlaneService {
                 .ok()
                 .flatten();
             let deleted = match &owner {
-                None => self
-                    .delete_unrecorded_snapshot(sandbox_id, &snapshot.snapshot_id)
-                    .await,
+                None => {
+                    self.delete_unrecorded_snapshot(sandbox_id, &snapshot.snapshot_id)
+                        .await
+                }
                 Some(_) => false,
             };
             if owner.as_deref() == Some(principal.organization_id.as_str()) {
@@ -2158,10 +2202,9 @@ impl ControlPlaneService {
             } else {
                 ErrorOutcome::Unknown
             };
-            failure.context.insert(
-                "provider_resource_id".into(),
-                json!(snapshot.snapshot_id),
-            );
+            failure
+                .context
+                .insert("provider_resource_id".into(), json!(snapshot.snapshot_id));
             failure.context.insert(
                 "cleanup_status".into(),
                 json!(if deleted { "deleted" } else { "unknown" }),
@@ -2189,11 +2232,12 @@ impl ControlPlaneService {
         runtime.delete_snapshot(snapshot_id).await.is_ok()
     }
 
-    pub async fn list_snapshots(&self, principal: &Principal) -> Result<Vec<Value>, ControlPlaneError> {
+    pub async fn list_snapshots(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<Value>, ControlPlaneError> {
         self.require(principal, Scope::SandboxesRead)?;
-        self.store
-            .list_snapshots(&principal.organization_id)
-            .await
+        self.store.list_snapshots(&principal.organization_id).await
     }
 
     async fn require_snapshot_access(
@@ -2355,11 +2399,7 @@ impl ControlPlaneService {
             .remove(sandbox_id);
         if let Some(coordinator) = self.attachment_coordinators.get(&record.backend).cloned() {
             coordinator
-                .forget(
-                    &principal.organization_id,
-                    sandbox_id,
-                    runtime.is_none(),
-                )
+                .forget(&principal.organization_id, sandbox_id, runtime.is_none())
                 .await;
         }
         let destroyed = match &runtime {
@@ -2727,8 +2767,10 @@ impl ControlPlaneService {
         let allowed_backends = match update.allowed_backends.clone() {
             None => None,
             Some(items) => {
-                let normalized: BTreeSet<String> =
-                    items.iter().map(|item| item.trim().to_lowercase()).collect();
+                let normalized: BTreeSet<String> = items
+                    .iter()
+                    .map(|item| item.trim().to_lowercase())
+                    .collect();
                 if let Some(unknown) = normalized
                     .iter()
                     .find(|item| !self.allowed_backends.contains(*item))
@@ -2767,10 +2809,7 @@ impl ControlPlaneService {
             .await
     }
 
-    pub async fn policy_summary(
-        &self,
-        principal: &Principal,
-    ) -> Result<Value, ControlPlaneError> {
+    pub async fn policy_summary(&self, principal: &Principal) -> Result<Value, ControlPlaneError> {
         self.require(principal, Scope::PoliciesRead)?;
         self.require(principal, Scope::UsageRead)?;
         let timestamp = self.now_iso();
@@ -2808,7 +2847,11 @@ impl ControlPlaneService {
             return Err(invalid(format!("backend is not enabled: {backend}")));
         }
         let previous = self.store.list_provider_health().await?.remove(&backend);
-        let settings = self.provider_settings.get(&backend).cloned().unwrap_or_default();
+        let settings = self
+            .provider_settings
+            .get(&backend)
+            .cloned()
+            .unwrap_or_default();
         let health_check = self.provider_health_checks.get(&backend).cloned();
         let configured = Self::provider_is_configured(&backend, &settings);
         let (status, message) = if !configured && health_check.is_none() {
@@ -2848,10 +2891,7 @@ impl ControlPlaneService {
                 != Some("degraded")
         {
             for organization_id in self.store.list_organization_ids().await? {
-                let configuration = self
-                    .store
-                    .get_alert_configuration(&organization_id)
-                    .await?;
+                let configuration = self.store.get_alert_configuration(&organization_id).await?;
                 if configuration.provider_degradation_enabled {
                     self.store
                         .record_alert(
@@ -2927,8 +2967,7 @@ impl ControlPlaneService {
                     actor_api_key_id: principal.api_key_id.clone(),
                     budget_threshold_percent: settings.budget_threshold_percent,
                     repeated_failures_count: settings.repeated_failures_count,
-                    repeated_failures_window_minutes: settings
-                        .repeated_failures_window_minutes,
+                    repeated_failures_window_minutes: settings.repeated_failures_window_minutes,
                     provider_degradation_enabled: settings.provider_degradation_enabled,
                     long_running_secs: settings.long_running_secs,
                     failed_cleanup_enabled: settings.failed_cleanup_enabled,
@@ -2965,8 +3004,8 @@ impl ControlPlaneService {
                     .stale_observation_secs
             }
         };
-        let stale_before = effective
-            .map(|value| isoformat(self.now() - ChronoDuration::seconds(value)));
+        let stale_before =
+            effective.map(|value| isoformat(self.now() - ChronoDuration::seconds(value)));
         self.store
             .list_lifecycle_issues(
                 &principal.organization_id,
@@ -3062,11 +3101,7 @@ impl ControlPlaneService {
         let deleted_at = self.now_iso();
         let deleted = self
             .store
-            .delete_webhook_subscription(
-                &principal.organization_id,
-                webhook_id,
-                Some(&deleted_at),
-            )
+            .delete_webhook_subscription(&principal.organization_id, webhook_id, Some(&deleted_at))
             .await?;
         if !deleted {
             return Err(not_found_error(format!("webhook not found: {webhook_id}")));
@@ -3093,9 +3128,7 @@ impl ControlPlaneService {
             return Err(invalid("timeout_secs must be positive"));
         }
         if options.lease_ttl_secs <= options.timeout_secs {
-            return Err(invalid(
-                "lease_ttl_secs must be greater than timeout_secs",
-            ));
+            return Err(invalid("lease_ttl_secs must be greater than timeout_secs"));
         }
         // Bound each claimed sub-batch so worst-case timeouts stay strictly
         // within half of the claim lease duration.
@@ -3136,8 +3169,7 @@ impl ControlPlaneService {
             let now = self.now();
             let now_iso = isoformat(now);
             let claim_token = format!("whc-{}", Uuid::new_v4().simple());
-            let lease_expires_at =
-                isoformat(now + milliseconds(options.lease_ttl_secs * 1000.0));
+            let lease_expires_at = isoformat(now + milliseconds(options.lease_ttl_secs * 1000.0));
             let due = self
                 .store
                 .claim_due_webhook_deliveries(
@@ -3169,7 +3201,9 @@ impl ControlPlaneService {
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
                     &payload_bytes,
-                    item.get("event_id").and_then(Value::as_str).unwrap_or_default(),
+                    item.get("event_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
                     item.get("delivery_id")
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
@@ -3253,9 +3287,9 @@ impl ControlPlaneService {
                         *summary.entry("dead_lettered".into()).or_insert(0) += 1;
                     }
                 } else {
-                    let delay = options.max_backoff_secs.min(
-                        options.base_backoff_secs * 2f64.powi((attempts - 1).max(0) as i32),
-                    );
+                    let delay = options
+                        .max_backoff_secs
+                        .min(options.base_backoff_secs * 2f64.powi((attempts - 1).max(0) as i32));
                     let next_at = isoformat(done_now + milliseconds(delay * 1000.0));
                     let updated = self
                         .store
@@ -3511,15 +3545,16 @@ impl ControlPlaneService {
             Err(_) => {
                 self.accrue_active(principal, Some(&observed_at)).await?;
                 let mut unknown = 0i64;
-                for record in self.store.list_sandboxes(&principal.organization_id, None).await? {
+                for record in self
+                    .store
+                    .list_sandboxes(&principal.organization_id, None)
+                    .await?
+                {
                     if record.backend != backend {
                         continue;
                     }
                     let active_identity = record.provider_resource_id.is_some()
-                        && matches!(
-                            record.status.as_str(),
-                            "creating" | "running" | "stopping"
-                        );
+                        && matches!(record.status.as_str(), "creating" | "running" | "stopping");
                     if active_identity || self.store.resource_is_held(&record.id).await? {
                         unknown += 1;
                     }
@@ -3568,9 +3603,7 @@ impl ControlPlaneService {
             .list_sandboxes(&principal.organization_id, None)
             .await?
             .into_iter()
-            .filter(|record| {
-                record.backend == backend && record.provider_resource_id.is_some()
-            })
+            .filter(|record| record.backend == backend && record.provider_resource_id.is_some())
             .collect();
         let known_resource_ids: BTreeSet<String> = known_records
             .iter()
@@ -3657,7 +3690,11 @@ impl ControlPlaneService {
         let mut updated = 0i64;
         let mut missing = 0i64;
         let mut unknown = 0i64;
-        for record in self.store.list_sandboxes(&principal.organization_id, None).await? {
+        for record in self
+            .store
+            .list_sandboxes(&principal.organization_id, None)
+            .await?
+        {
             if record.backend == backend
                 && record.provider_resource_id.is_none()
                 && self.store.resource_is_held(&record.id).await?
@@ -3668,10 +3705,8 @@ impl ControlPlaneService {
         for record in &known_records {
             let resource_id = record.provider_resource_id.clone().unwrap_or_default();
             let mut observation = by_resource.get(&resource_id).cloned();
-            let active = matches!(
-                record.status.as_str(),
-                "creating" | "running" | "stopping"
-            ) || self.store.resource_is_held(&record.id).await?;
+            let active = matches!(record.status.as_str(), "creating" | "running" | "stopping")
+                || self.store.resource_is_held(&record.id).await?;
             let Some(present) = observation.clone() else {
                 if !active {
                     // Never probe terminal resources or reopen their billable window.
@@ -3750,12 +3785,8 @@ impl ControlPlaneService {
                 continue;
             };
             if self.requires_provenance_classification(observation) {
-                let (classification, reason, sandbox_id, incarnation_id, provenance_status) =
-                    self.classify_unknown_resource(
-                        &principal.organization_id,
-                        &backend,
-                        observation,
-                    )
+                let (classification, reason, sandbox_id, incarnation_id, provenance_status) = self
+                    .classify_unknown_resource(&principal.organization_id, &backend, observation)
                     .await;
                 if matches!(classification.as_str(), "ambiguous" | "response_loss") {
                     self.store
@@ -4113,9 +4144,7 @@ impl ControlPlaneService {
                 .get_quarantined_resource(&principal.organization_id, quarantine_id)
                 .await?;
             if entry.get("status").and_then(Value::as_str) != Some("quarantined") {
-                return Err(conflict_error(
-                    "quarantined resource is already resolved",
-                ));
+                return Err(conflict_error("quarantined resource is already resolved"));
             }
             target_status = "resolved_dismissed";
         }
@@ -4160,7 +4189,10 @@ impl ControlPlaneService {
         principal: &Principal,
     ) -> Result<Value, ControlPlaneError> {
         self.require(principal, Scope::SandboxesRead)?;
-        let records = self.store.list_sandboxes(&principal.organization_id, None).await?;
+        let records = self
+            .store
+            .list_sandboxes(&principal.organization_id, None)
+            .await?;
         let mut unreconciled = 0i64;
         let mut provider_reported = 0i64;
         let mut reconciled = 0i64;
@@ -4253,15 +4285,9 @@ impl ControlPlaneService {
             let completed_at = self.now_iso();
             let bookkeeping = async {
                 if status == "failed" {
-                    let backend = self
-                        .store
-                        .get_sandbox_internal(&sandbox_id)
-                        .await?
-                        .backend;
-                    let mut failure = SandboxError::with_kind(
-                        ErrorKind::Sandbox,
-                        "Shutdown cleanup failed.",
-                    );
+                    let backend = self.store.get_sandbox_internal(&sandbox_id).await?.backend;
+                    let mut failure =
+                        SandboxError::with_kind(ErrorKind::Sandbox, "Shutdown cleanup failed.");
                     failure.backend = Some(backend.clone());
                     failure.op = Some("destroy".into());
                     let normalized = normalize_provider_error(failure, &backend, "destroy");
@@ -4414,9 +4440,8 @@ impl ControlPlaneService {
         self.supervisor_stopping.store(true, Ordering::SeqCst);
         self.supervisor_stop.notify_waiters();
         if let Some(handle) = self.supervisor_task.lock().await.take() {
-            let timeout = std::time::Duration::from_secs_f64(
-                (self.supervision_interval_secs + 1.0).max(1.0),
-            );
+            let timeout =
+                std::time::Duration::from_secs_f64((self.supervision_interval_secs + 1.0).max(1.0));
             if tokio::time::timeout(timeout, handle).await.is_err() {
                 // The loop stops on the next tick; shutdown must not hang.
             }
@@ -4541,7 +4566,10 @@ impl ControlPlaneService {
         observation: &ProviderObservation,
         reported_at: &str,
     ) -> Result<bool, ControlPlaneError> {
-        if !matches!(observation.status.as_str(), "failed" | "terminated" | "missing") {
+        if !matches!(
+            observation.status.as_str(),
+            "failed" | "terminated" | "missing"
+        ) {
             return Ok(false);
         }
         if !matches!(before.status.as_str(), "creating" | "running" | "stopping")
@@ -4558,10 +4586,8 @@ impl ControlPlaneService {
         {
             return Ok(false);
         }
-        if !matches!(
-            after.status.as_str(),
-            "failed" | "terminated" | "destroyed"
-        ) && !after.provider_missing
+        if !matches!(after.status.as_str(), "failed" | "terminated" | "destroyed")
+            && !after.provider_missing
         {
             return Ok(false);
         }
@@ -4624,10 +4650,8 @@ impl ControlPlaneService {
         let mut all_candidates: Vec<(String, SandboxRecord)> = Vec::new();
         for organization_id in self.store.list_organization_ids().await? {
             for record in self.store.list_sandboxes(&organization_id, None).await? {
-                let active = matches!(
-                    record.status.as_str(),
-                    "creating" | "running" | "stopping"
-                ) || self.store.resource_is_held(&record.id).await?;
+                let active = matches!(record.status.as_str(), "creating" | "running" | "stopping")
+                    || self.store.resource_is_held(&record.id).await?;
                 if record.backend == backend && record.provider_resource_id.is_some() && active {
                     all_candidates.push((organization_id.clone(), record));
                 }
@@ -4640,9 +4664,7 @@ impl ControlPlaneService {
                 .remove(backend);
             return Ok(stats);
         }
-        all_candidates.sort_by(|left, right| {
-            (&left.0, &left.1.id).cmp(&(&right.0, &right.1.id))
-        });
+        all_candidates.sort_by(|left, right| (&left.0, &left.1.id).cmp(&(&right.0, &right.1.id)));
         let ordered: Vec<(String, SandboxRecord)> = match cursor {
             None => all_candidates,
             Some((org, sandbox_id)) => {
@@ -4761,7 +4783,8 @@ impl ControlPlaneService {
                             provider_uid: None,
                         },
                     );
-                } else if let Some(chosen) = same_time.iter().min_by_key(|item| &item.observation_id)
+                } else if let Some(chosen) =
+                    same_time.iter().min_by_key(|item| &item.observation_id)
                 {
                     by_resource.insert(resource_id.clone(), (*chosen).clone());
                 }
@@ -4867,14 +4890,10 @@ impl ControlPlaneService {
             }
             let mut backoff = self.reconciliation_backoff.lock().expect("backoff");
             if backend_failed {
-                let failures = backoff
-                    .get(backend)
-                    .map(|entry| entry.0 + 1)
-                    .unwrap_or(1);
-                let delay = self.reconciliation_backoff_max_secs.min(
-                    self.reconciliation_backoff_base_secs
-                        * 2f64.powi((failures - 1) as i32),
-                );
+                let failures = backoff.get(backend).map(|entry| entry.0 + 1).unwrap_or(1);
+                let delay = self
+                    .reconciliation_backoff_max_secs
+                    .min(self.reconciliation_backoff_base_secs * 2f64.powi((failures - 1) as i32));
                 backoff.insert(
                     backend.to_string(),
                     (failures, now_utc + milliseconds(delay * 1000.0)),
@@ -5049,17 +5068,11 @@ impl ControlPlaneService {
                     };
                     if known
                         .as_ref()
-                        .is_some_and(|values| {
-                            !values.contains(&observation.provider_resource_id)
-                        })
+                        .is_some_and(|values| !values.contains(&observation.provider_resource_id))
                         && self.requires_provenance_classification(&observation)
                     {
-                        let (classification, reason, sandbox_id, incarnation_id, provenance) =
-                            self.classify_unknown_resource(
-                                &organization_id,
-                                backend,
-                                &observation,
-                            )
+                        let (classification, reason, sandbox_id, incarnation_id, provenance) = self
+                            .classify_unknown_resource(&organization_id, backend, &observation)
                             .await;
                         if matches!(classification.as_str(), "ambiguous" | "response_loss") {
                             self.store
@@ -5195,20 +5208,21 @@ impl ControlPlaneService {
                         continue;
                     }
                     remaining_deletes -= 1;
-                    let cleanup_status = match invoke_terminator(
-                        &terminator,
-                        &organization_id,
-                        &resource_id,
-                    ) {
-                        Ok(()) => {
-                            self.orphan_first_seen
-                                .lock()
-                                .expect("orphan first seen")
-                                .remove(&(organization_id.clone(), backend.clone(), resource_id.clone()));
-                            "deleted"
-                        }
-                        Err(_) => "failed",
-                    };
+                    let cleanup_status =
+                        match invoke_terminator(&terminator, &organization_id, &resource_id) {
+                            Ok(()) => {
+                                self.orphan_first_seen
+                                    .lock()
+                                    .expect("orphan first seen")
+                                    .remove(&(
+                                        organization_id.clone(),
+                                        backend.clone(),
+                                        resource_id.clone(),
+                                    ));
+                                "deleted"
+                            }
+                            Err(_) => "failed",
+                        };
                     let completed = self
                         .store
                         .complete_orphan_cleanup(
@@ -5227,14 +5241,11 @@ impl ControlPlaneService {
                         continue;
                     }
                     *result.entry("orphan_failures".into()).or_insert(0) += 1;
-                    let configuration = self
-                        .store
-                        .get_alert_configuration(&organization_id)
-                        .await?;
+                    let configuration =
+                        self.store.get_alert_configuration(&organization_id).await?;
                     if configuration.failed_cleanup_enabled {
-                        let dedupe_key = format!(
-                            "failed_cleanup:orphan:{backend}:{resource_id}:{timestamp}"
-                        );
+                        let dedupe_key =
+                            format!("failed_cleanup:orphan:{backend}:{resource_id}:{timestamp}");
                         let (_, payload_bytes) = build_webhook_payload(
                             &dedupe_key,
                             "failed_cleanup",
@@ -5349,26 +5360,19 @@ impl ControlPlaneService {
                 .fail_termination(
                     &record.id,
                     timestamp,
-                    &provider_error_payload(
-                        &normalize_provider_error(
-                            SandboxError::with_kind(
-                                ErrorKind::Sandbox,
-                                "supervised cleanup failed",
-                            )
+                    &provider_error_payload(&normalize_provider_error(
+                        SandboxError::with_kind(ErrorKind::Sandbox, "supervised cleanup failed")
                             .backend(record.backend.clone())
                             .op("destroy"),
-                            &record.backend,
-                            "destroy",
-                        ),
-                    ),
+                        &record.backend,
+                        "destroy",
+                    )),
                     Some(record.version),
                 )
                 .await?;
             let _ = normalized;
             let mut retained = false;
-            if idle
-                && let Some(runtime) = runtime
-            {
+            if idle && let Some(runtime) = runtime {
                 // Idle cleanup is retried on a later pass; keep the only handle
                 // that can reach the provider without a terminator.
                 self.runtimes
@@ -5441,14 +5445,8 @@ impl ControlPlaneService {
                 record.expires_at.as_deref().unwrap_or_default()
             )
         };
-        self.record_lifecycle_estimate(
-            &final_record,
-            timestamp,
-            &observation_id,
-            None,
-            None,
-        )
-        .await?;
+        self.record_lifecycle_estimate(&final_record, timestamp, &observation_id, None, None)
+            .await?;
         Ok(true)
     }
 
@@ -5533,13 +5531,8 @@ impl ControlPlaneService {
                         organization_id,
                         "repeated_failures",
                         "critical",
-                        &format!(
-                            "{failures} sandbox failures occurred in the configured window."
-                        ),
-                        &format!(
-                            "failures:{}:{count}",
-                            when.format("%Y-%m-%dT%H")
-                        ),
+                        &format!("{failures} sandbox failures occurred in the configured window."),
+                        &format!("failures:{}:{count}", when.format("%Y-%m-%dT%H")),
                         &timestamp,
                         Some("organization"),
                         Some(organization_id),
@@ -5580,8 +5573,7 @@ impl ControlPlaneService {
                     .clone()
                     .or_else(|| record.running_at.clone())
                     .unwrap_or_else(|| record.created_at.clone());
-                let dedupe_key =
-                    format!("stale_observation:{}:{last_seen}", record.id);
+                let dedupe_key = format!("stale_observation:{}:{last_seen}", record.id);
                 let (_, payload_bytes) = build_webhook_payload(
                     &dedupe_key,
                     "stale_observation",
@@ -5709,7 +5701,11 @@ impl ControlPlaneService {
     }
 
     fn provider_public_status(&self, backend: &str, stored: Option<&Value>) -> Value {
-        let settings = self.provider_settings.get(backend).cloned().unwrap_or_default();
+        let settings = self
+            .provider_settings
+            .get(backend)
+            .cloned()
+            .unwrap_or_default();
         let configured = Self::provider_is_configured(backend, &settings);
         json!({
             "backend": backend,
@@ -5759,10 +5755,7 @@ impl ControlPlaneService {
             }
             _ => Decimal::ZERO,
         };
-        let rate: Decimal = record
-            .hourly_rate_usd
-            .parse()
-            .unwrap_or(Decimal::ZERO);
+        let rate: Decimal = record.hourly_rate_usd.parse().unwrap_or(Decimal::ZERO);
         if rate.is_zero() && provider_cost.is_none() {
             return Ok(());
         }
@@ -5919,7 +5912,9 @@ fn truncate_text(text: &str, max: usize) -> String {
 }
 
 fn display_option(value: Option<i64>) -> String {
-    value.map(|value| value.to_string()).unwrap_or_else(|| "None".into())
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "None".into())
 }
 
 /// Python's `str(...)` of an optional JSON scalar.
@@ -5975,9 +5970,7 @@ fn attachment_failure(error: AttachmentError) -> ControlPlaneError {
     match error.kind {
         AttachmentErrorKind::Conflict => conflict_error(error.message),
         AttachmentErrorKind::InvalidDescriptor => invalid(error.message),
-        AttachmentErrorKind::Attachment => {
-            ControlPlaneError::new(500, "attachment", error.message)
-        }
+        AttachmentErrorKind::Attachment => ControlPlaneError::new(500, "attachment", error.message),
     }
 }
 
@@ -6018,7 +6011,6 @@ impl ResourceSampler for RuntimeSampler {
         self.0.resource_usage().await
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -6072,7 +6064,14 @@ mod tests {
         let principal = plane.service.store.authenticate(&secret).await.unwrap();
         let sandbox = plane
             .service
-            .create_sandbox(&principal, Some("local"), &json!({"cpu": 2}), None, None, None)
+            .create_sandbox(
+                &principal,
+                Some("local"),
+                &json!({"cpu": 2}),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let (_, other_secret) = plane.bootstrap("Other").await;
@@ -6098,7 +6097,12 @@ mod tests {
         let principal = plane.service.store.authenticate(&secret).await.unwrap();
         let issued = plane
             .service
-            .issue_api_key(&principal, "Read only", &["sandboxes:read".to_string()], None)
+            .issue_api_key(
+                &principal,
+                "Read only",
+                &["sandboxes:read".to_string()],
+                None,
+            )
             .await
             .unwrap();
         let read_only_secret = issued

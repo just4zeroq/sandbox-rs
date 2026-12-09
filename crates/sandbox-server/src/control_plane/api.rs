@@ -12,12 +12,12 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use futures::future::FusedFuture;
-use futures::FutureExt;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
+use futures::FutureExt;
+use futures::future::FusedFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -109,9 +109,7 @@ impl std::fmt::Debug for ApiOptions {
 }
 
 /// One in-flight readiness probe shared by every waiting caller.
-type SharedProbe = futures::future::Shared<
-    futures::future::BoxFuture<'static, Result<(), String>>,
->;
+type SharedProbe = futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -438,7 +436,10 @@ pub fn router(service: Arc<ControlPlaneService>, options: ApiOptions) -> Router 
         .route("/v1/api-keys/{key_id}", delete(revoke_api_key))
         .route("/v1/sandboxes", post(create_sandbox))
         .route("/v1/sandboxes", get(list_sandboxes))
-        .route("/v1/sandboxes/terminate", post(terminate_sandboxes_by_labels))
+        .route(
+            "/v1/sandboxes/terminate",
+            post(terminate_sandboxes_by_labels),
+        )
         .route("/v1/sandboxes/{sandbox_id}", get(get_sandbox))
         .route("/v1/sandboxes/{sandbox_id}", delete(destroy_sandbox))
         .route("/v1/sandboxes/{sandbox_id}/detail", get(sandbox_detail))
@@ -449,7 +450,10 @@ pub fn router(service: Arc<ControlPlaneService>, options: ApiOptions) -> Router 
         .route("/v1/sandboxes/{sandbox_id}/files", get(list_files))
         .route("/v1/sandboxes/{sandbox_id}/files/content", get(read_file))
         .route("/v1/sandboxes/{sandbox_id}/files/content", put(write_file))
-        .route("/v1/sandboxes/{sandbox_id}/snapshots", post(create_snapshot))
+        .route(
+            "/v1/sandboxes/{sandbox_id}/snapshots",
+            post(create_snapshot),
+        )
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/sandboxes/{sandbox_id}/suspend", post(suspend_sandbox))
         .route("/v1/sandboxes/{sandbox_id}/wake", post(wake_sandbox))
@@ -509,10 +513,7 @@ async fn dashboard_page() -> Response {
 
 async fn local_dashboard_page(State(state): State<ApiState>) -> Response {
     if !state.options.enable_local_dashboard_login {
-        return detail_response(
-            StatusCode::NOT_FOUND,
-            "local dashboard login is disabled",
-        );
+        return detail_response(StatusCode::NOT_FOUND, "local dashboard login is disabled");
     }
     dashboard_page().await
 }
@@ -548,16 +549,16 @@ async fn readyz(State(state): State<ApiState>) -> Response {
         match reusable {
             Some(shared) => shared,
             None => {
-                let check: futures::future::BoxFuture<'static, Result<(), String>> =
-                    match &state.options.readiness_check {
-                        Some(check) => check(),
-                        None => {
-                            let store = state.service.store.clone();
-                            Box::pin(async move {
-                                store.ping().await.map_err(|error| error.message)
-                            })
-                        }
-                    };
+                let check: futures::future::BoxFuture<'static, Result<(), String>> = match &state
+                    .options
+                    .readiness_check
+                {
+                    Some(check) => check(),
+                    None => {
+                        let store = state.service.store.clone();
+                        Box::pin(async move { store.ping().await.map_err(|error| error.message) })
+                    }
+                };
                 let shared = check.shared();
                 *slot = Some(shared.clone());
                 shared
@@ -638,10 +639,8 @@ async fn security_middleware(
             .await
             .unwrap_or(false);
         if !valid {
-            let mut response = detail_response(
-                StatusCode::FORBIDDEN,
-                "CSRF token is missing or invalid",
-            );
+            let mut response =
+                detail_response(StatusCode::FORBIDDEN, "CSRF token is missing or invalid");
             if path.starts_with("/v1/jobs") {
                 response = with_no_store(response);
             }
@@ -695,7 +694,11 @@ fn with_no_store(mut response: Response) -> Response {
 const ROUTE_ACTIONS: &[(&str, &str, &str)] = &[
     ("POST", "/v1/sandboxes", "sandbox.create"),
     ("DELETE", "/v1/sandboxes/*", "sandbox.terminate"),
-    ("POST", "/v1/sandboxes/terminate", "sandbox.terminate_by_labels"),
+    (
+        "POST",
+        "/v1/sandboxes/terminate",
+        "sandbox.terminate_by_labels",
+    ),
     ("POST", "/v1/sandboxes/*/execute", "sandbox.execute"),
     ("POST", "/v1/sandboxes/*/attach", "sandbox.attach"),
     ("GET", "/v1/sandboxes/*/files", "sandbox.list_files"),
@@ -707,7 +710,11 @@ const ROUTE_ACTIONS: &[(&str, &str, &str)] = &[
     ("POST", "/v1/sandboxes/*/ports", "sandbox.expose_port"),
     ("PUT", "/v1/sandboxes/*/network", "sandbox.set_network"),
     ("PUT", "/v1/policies/current", "policy.update"),
-    ("POST", "/v1/providers/*/health-check", "provider.health_check"),
+    (
+        "POST",
+        "/v1/providers/*/health-check",
+        "provider.health_check",
+    ),
     ("POST", "/v1/reconciliation/*", "provider.reconcile"),
     ("POST", "/v1/api-keys", "api_key.create"),
     ("DELETE", "/v1/api-keys/*", "api_key.revoke"),
@@ -772,11 +779,7 @@ fn problem(err: ControlPlaneError) -> Response {
     add_security_headers((status, Json(json!({ "detail": detail }))).into_response())
 }
 
-fn require_scope(
-    principal: &Principal,
-    scope: Scope,
-    name: &str,
-) -> Result<(), ControlPlaneError> {
+fn require_scope(principal: &Principal, scope: Scope, name: &str) -> Result<(), ControlPlaneError> {
     if principal.allows(scope) {
         Ok(())
     } else {
@@ -839,9 +842,7 @@ fn if_match_version(value: Option<&str>) -> Result<Option<i32>, ControlPlaneErro
         .parse()
         .map_err(|_| invalid("If-Match must contain a sandbox version"))?;
     if version < 1 {
-        return Err(invalid(
-            "If-Match must contain a positive sandbox version",
-        ));
+        return Err(invalid("If-Match must contain a positive sandbox version"));
     }
     Ok(Some(version))
 }
@@ -924,7 +925,11 @@ async fn create_dashboard_session(
     let session = state
         .service
         .store
-        .create_web_session(&api_key, state.options.session_ttl_seconds, Some(&timestamp))
+        .create_web_session(
+            &api_key,
+            state.options.session_ttl_seconds,
+            Some(&timestamp),
+        )
         .await;
     let (token, csrf_token, session_id, principal) = match session {
         Ok(value) => value,
@@ -1024,8 +1029,7 @@ async fn session(
         Ok(principal) => principal,
         Err(error) => return problem(error),
     };
-    let role = if principal.allows(Scope::PoliciesWrite)
-        && principal.allows(Scope::ProvidersWrite)
+    let role = if principal.allows(Scope::PoliciesWrite) && principal.allows(Scope::ProvidersWrite)
     {
         "administrator"
     } else if principal.allows(Scope::SandboxesTerminate) {
@@ -1037,11 +1041,13 @@ async fn session(
     result.insert("api_key_id".into(), json!(principal.api_key_id));
     result.insert(
         "scopes".into(),
-        json!(principal
-            .scopes
-            .iter()
-            .map(|scope| scope.as_str())
-            .collect::<Vec<_>>()),
+        json!(
+            principal
+                .scopes
+                .iter()
+                .map(|scope| scope.as_str())
+                .collect::<Vec<_>>()
+        ),
     );
     result.insert("role".into(), json!(role));
     result.insert(
@@ -1268,7 +1274,11 @@ async fn check_provider_health(
         Ok(principal) => principal,
         Err(error) => return problem(error),
     };
-    match state.service.check_provider_health(&principal, &backend).await {
+    match state
+        .service
+        .check_provider_health(&principal, &backend)
+        .await
+    {
         Ok(value) => ok(value),
         Err(error) => problem(error),
     }
@@ -1289,18 +1299,11 @@ async fn get_alert_configuration(
     Extension(auth): Extension<RequestAuth>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AlertsRead,
-        "alerts:read",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AlertsRead, "alerts:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     match state.service.get_alert_configuration(&principal).await {
         Ok(configuration) => ok(alert_value(&configuration)),
         Err(error) => problem(error),
@@ -1313,18 +1316,11 @@ async fn set_alert_configuration(
     headers: HeaderMap,
     Json(body): Json<AlertConfigurationUpdate>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AlertsWrite,
-        "alerts:write",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AlertsWrite, "alerts:write").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     // Pydantic's defaults are supplied only when the field was omitted, so an
     // omitted unexpected/exit or stale threshold must not overwrite state.
     let mut omitted: BTreeSet<String> = BTreeSet::new();
@@ -1337,9 +1333,7 @@ async fn set_alert_configuration(
     let settings = AlertSettings {
         budget_threshold_percent: body.budget_threshold_percent,
         repeated_failures_count: body.repeated_failures_count,
-        repeated_failures_window_minutes: body
-            .repeated_failures_window_minutes
-            .unwrap_or(60),
+        repeated_failures_window_minutes: body.repeated_failures_window_minutes.unwrap_or(60),
         provider_degradation_enabled: body.provider_degradation_enabled.unwrap_or(true),
         long_running_secs: body.long_running_secs,
         failed_cleanup_enabled: body.failed_cleanup_enabled.unwrap_or(true),
@@ -1363,18 +1357,11 @@ async fn list_alerts(
     headers: HeaderMap,
     Query(query): Query<CursorQuery>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AlertsRead,
-        "alerts:read",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AlertsRead, "alerts:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     let limit = match limit_of(query.limit, 50, 200) {
         Ok(limit) => limit,
         Err(error) => return problem(error),
@@ -1383,11 +1370,7 @@ async fn list_alerts(
         Ok(offset) => offset,
         Err(error) => return problem(error),
     };
-    match state
-        .service
-        .alert_history(&principal, offset, limit)
-        .await
-    {
+    match state.service.alert_history(&principal, offset, limit).await {
         Ok((items, next)) => ok(json!({
             "items": items,
             "next_cursor": encode_cursor(next.unwrap_or(0)),
@@ -1456,18 +1439,11 @@ async fn create_webhook(
     headers: HeaderMap,
     Json(body): Json<WebhookCreateRequest>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AlertsWrite,
-        "alerts:write",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AlertsWrite, "alerts:write").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     let Some(url) = body.url else {
         return detail_response(StatusCode::UNPROCESSABLE_ENTITY, "url is required");
     };
@@ -1492,18 +1468,11 @@ async fn list_webhooks(
     Extension(auth): Extension<RequestAuth>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AlertsRead,
-        "alerts:read",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AlertsRead, "alerts:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     match state.service.list_webhooks(&principal).await {
         Ok(items) => ok(json!({"items": items})),
         Err(error) => problem(error),
@@ -1516,18 +1485,11 @@ async fn delete_webhook(
     headers: HeaderMap,
     Path(webhook_id): Path<String>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AlertsWrite,
-        "alerts:write",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AlertsWrite, "alerts:write").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     match state.service.delete_webhook(&principal, &webhook_id).await {
         Ok(()) => ok(json!({"deleted": true, "id": webhook_id})),
         Err(error) => problem(error),
@@ -1542,18 +1504,11 @@ async fn list_audit(
     headers: HeaderMap,
     Query(query): Query<CursorQuery>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::AuditRead,
-        "audit:read",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::AuditRead, "audit:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     let limit = match limit_of(query.limit, 50, 200) {
         Ok(limit) => limit,
         Err(error) => return problem(error),
@@ -1562,11 +1517,7 @@ async fn list_audit(
         Ok(offset) => offset,
         Err(error) => return problem(error),
     };
-    match state
-        .service
-        .audit_history(&principal, offset, limit)
-        .await
-    {
+    match state.service.audit_history(&principal, offset, limit).await {
         Ok((items, next)) => ok(json!({
             "items": items,
             "next_cursor": encode_cursor(next.unwrap_or(0)),
@@ -1672,18 +1623,11 @@ async fn export_csv(
     Path(file): Path<String>,
     Query(query): Query<CursorQuery>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::ExportsRead,
-        "exports:read",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::ExportsRead, "exports:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     let Some(kind) = file.strip_suffix(".csv") else {
         return detail_response(StatusCode::NOT_FOUND, "Not Found");
     };
@@ -1797,12 +1741,11 @@ async fn list_api_keys(
     Extension(auth): Extension<RequestAuth>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate(&state, &auth, &headers, Scope::KeysWrite, "keys:write")
-        .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::KeysWrite, "keys:write").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     match state
         .service
         .store
@@ -1820,12 +1763,11 @@ async fn issue_api_key(
     headers: HeaderMap,
     Json(body): Json<APIKeyCreate>,
 ) -> Response {
-    let principal = match authenticate(&state, &auth, &headers, Scope::KeysWrite, "keys:write")
-        .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::KeysWrite, "keys:write").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     let name = body.name.unwrap_or_default();
     if name.is_empty() || name.chars().count() > 200 {
         return detail_response(
@@ -1836,12 +1778,7 @@ async fn issue_api_key(
     let scopes = body.scopes.unwrap_or_else(|| vec!["*".to_string()]);
     match state
         .service
-        .issue_api_key(
-            &principal,
-            &name,
-            &scopes,
-            body.expires_at.as_deref(),
-        )
+        .issue_api_key(&principal, &name, &scopes, body.expires_at.as_deref())
         .await
     {
         Ok(issued) => created(issued),
@@ -1855,12 +1792,11 @@ async fn revoke_api_key(
     headers: HeaderMap,
     Path(key_id): Path<String>,
 ) -> Response {
-    let principal = match authenticate(&state, &auth, &headers, Scope::KeysWrite, "keys:write")
-        .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::KeysWrite, "keys:write").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     match state
         .service
         .store
@@ -1925,7 +1861,12 @@ async fn create_sandbox(
         }
     };
     push("preset", body.preset.map(Value::String));
-    push("cpu", body.cpu.and_then(serde_json::Number::from_f64).map(Value::Number));
+    push(
+        "cpu",
+        body.cpu
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+    );
     push("memory_mb", body.memory_mb.map(|value| json!(value)));
     push("disk_mb", body.disk_mb.map(|value| json!(value)));
     push("gpu", body.gpu.map(Value::String));
@@ -1936,7 +1877,10 @@ async fn create_sandbox(
     );
     push("image", body.image.map(Value::String));
     push("env_vars", body.env_vars.map(|value| json!(value)));
-    push("allow_internet", body.allow_internet.map(|value| json!(value)));
+    push(
+        "allow_internet",
+        body.allow_internet.map(|value| json!(value)),
+    );
     push("app_name", body.app_name.map(Value::String));
     push("template", body.template.map(Value::String));
     push("snapshot_id", body.snapshot_id.map(Value::String));
@@ -1998,24 +1942,25 @@ async fn list_sandboxes(
         Ok(principal) => principal,
         Err(error) => return problem(error),
     };
-    let selector = match crate::control_plane::labels::parse_label_selector(
-        query.label.as_deref(),
-        true,
-    ) {
-        Ok(selector) => selector,
-        Err(message) => return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message),
-    };
+    let selector =
+        match crate::control_plane::labels::parse_label_selector(query.label.as_deref(), true) {
+            Ok(selector) => selector,
+            Err(message) => return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message),
+        };
     if selector.len() > MAX_LABELS {
         return detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("at most {MAX_LABELS} labels are allowed"),
         );
     }
-    match state.service.list_sandboxes(&principal, Some(&selector)).await {
-        Ok(records) => ok(json!(records
-            .iter()
-            .map(sandbox_response)
-            .collect::<Vec<_>>())),
+    match state
+        .service
+        .list_sandboxes(&principal, Some(&selector))
+        .await
+    {
+        Ok(records) => ok(json!(
+            records.iter().map(sandbox_response).collect::<Vec<_>>()
+        )),
         Err(error) => problem(error),
     }
 }
@@ -2039,10 +1984,7 @@ async fn terminate_sandboxes_by_labels(
         Err(error) => return problem(error),
     };
     if body.labels.is_empty() {
-        return detail_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "labels must not be empty",
-        );
+        return detail_response(StatusCode::UNPROCESSABLE_ENTITY, "labels must not be empty");
     }
     if let Err(message) = validate_labels(Some(&body.labels), true) {
         return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message);
@@ -2132,18 +2074,11 @@ async fn resource_usage(
     headers: HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let principal = match authenticate(
-        &state,
-        &auth,
-        &headers,
-        Scope::UsageRead,
-        "usage:read",
-    )
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::UsageRead, "usage:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     match state.service.resource_usage(&principal, &sandbox_id).await {
         Ok(value) => ok(value),
         Err(error) => problem(error),
@@ -2582,21 +2517,10 @@ async fn run_agent(
         return detail_response(StatusCode::UNPROCESSABLE_ENTITY, "prompt is required");
     };
     if prompt.is_empty() {
-        return detail_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "prompt must not be empty",
-        );
+        return detail_response(StatusCode::UNPROCESSABLE_ENTITY, "prompt must not be empty");
     }
     let harness = body.harness.unwrap_or_else(|| "claude-code".into());
-    if ![
-        "claude-code",
-        "opencode",
-        "grok",
-        "codex",
-        "antigravity",
-    ]
-    .contains(&harness.as_str())
-    {
+    if !["claude-code", "opencode", "grok", "codex", "antigravity"].contains(&harness.as_str()) {
         return detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "harness is not a supported value",
@@ -2666,12 +2590,11 @@ async fn costs(
     headers: HeaderMap,
     Query(query): Query<CostQuery>,
 ) -> Response {
-    let principal = match authenticate(&state, &auth, &headers, Scope::UsageRead, "usage:read")
-        .await
-    {
-        Ok(principal) => principal,
-        Err(error) => return problem(error),
-    };
+    let principal =
+        match authenticate(&state, &auth, &headers, Scope::UsageRead, "usage:read").await {
+            Ok(principal) => principal,
+            Err(error) => return problem(error),
+        };
     let group_by = query.group_by.unwrap_or_else(|| "sandbox".into());
     if !matches!(group_by.as_str(), "sandbox" | "backend" | "day") {
         return detail_response(
@@ -2867,22 +2790,14 @@ mod tests {
             let plane = TestPlane::open(options()).await;
             let (_, secret) = plane.bootstrap("Acme").await;
             let app = router(Arc::clone(&plane.service), ApiOptions::default());
-            Self {
-                plane,
-                app,
-                secret,
-            }
+            Self { plane, app, secret }
         }
 
         async fn open_with_pepper(pepper: &str) -> Self {
             let plane = TestPlane::open_with_pepper(options(), pepper).await;
             let (_, secret) = plane.bootstrap("Acme").await;
             let app = router(Arc::clone(&plane.service), ApiOptions::default());
-            Self {
-                plane,
-                app,
-                secret,
-            }
+            Self { plane, app, secret }
         }
 
         async fn call(
@@ -3078,9 +2993,7 @@ mod tests {
                 .starts_with("application/javascript")
         );
 
-        let (missing_status, _, _) = lifecycle
-            .raw("GET", "/dashboard/assets/missing.js")
-            .await;
+        let (missing_status, _, _) = lifecycle.raw("GET", "/dashboard/assets/missing.js").await;
         assert_eq!(missing_status, 404);
         lifecycle.plane.service.close().await;
     }
@@ -3090,10 +3003,18 @@ mod tests {
         let lifecycle = Lifecycle::open().await;
         let headers = [("idempotency-key", "launch-42")];
         let first = lifecycle
-            .post("/v1/sandboxes", json!({"backend": "local", "cpu": 2}), &headers)
+            .post(
+                "/v1/sandboxes",
+                json!({"backend": "local", "cpu": 2}),
+                &headers,
+            )
             .await;
         let second = lifecycle
-            .post("/v1/sandboxes", json!({"backend": "local", "cpu": 2}), &headers)
+            .post(
+                "/v1/sandboxes",
+                json!({"backend": "local", "cpu": 2}),
+                &headers,
+            )
             .await;
 
         assert_eq!(first.0, 201);
@@ -3124,10 +3045,18 @@ mod tests {
         let lifecycle = Lifecycle::open().await;
         let headers = [("idempotency-key", "launch-42")];
         let first = lifecycle
-            .post("/v1/sandboxes", json!({"backend": "local", "cpu": 1}), &headers)
+            .post(
+                "/v1/sandboxes",
+                json!({"backend": "local", "cpu": 1}),
+                &headers,
+            )
             .await;
         let second = lifecycle
-            .post("/v1/sandboxes", json!({"backend": "local", "cpu": 2}), &headers)
+            .post(
+                "/v1/sandboxes",
+                json!({"backend": "local", "cpu": 2}),
+                &headers,
+            )
             .await;
 
         assert_eq!(first.0, 201);
@@ -3220,7 +3149,13 @@ mod tests {
         assert_eq!(
             keys.keys().copied().collect::<Vec<_>>(),
             vec![
-                "backend", "code", "context", "message", "op", "outcome", "retryable"
+                "backend",
+                "code",
+                "context",
+                "message",
+                "op",
+                "outcome",
+                "retryable"
             ]
         );
         assert_eq!(detail["code"], json!("timeout"));
@@ -3252,8 +3187,7 @@ mod tests {
             "{} {}",
             crate::control_plane::test_support::column_text(&rows[0], "latest_error_json")
                 .unwrap_or_default(),
-            crate::control_plane::test_support::column_text(&rows[0], "error")
-                .unwrap_or_default()
+            crate::control_plane::test_support::column_text(&rows[0], "error").unwrap_or_default()
         );
         assert!(!stored.contains("do-not-leak"));
         let attempts = fetch_all(
@@ -3346,8 +3280,8 @@ mod tests {
         assert!(!text.contains("SUPER_SECRET"));
         assert_eq!(lifecycle.plane.factory.created().len(), 1);
         let rows = fetch_all(&lifecycle.plane.path, "SELECT error FROM executions").await;
-        let stored = crate::control_plane::test_support::column_text(&rows[0], "error")
-            .unwrap_or_default();
+        let stored =
+            crate::control_plane::test_support::column_text(&rows[0], "error").unwrap_or_default();
         assert!(!stored.contains("SUPER_SECRET"));
         lifecycle.plane.service.close().await;
     }

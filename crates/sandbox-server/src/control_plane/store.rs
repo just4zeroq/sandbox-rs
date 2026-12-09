@@ -19,16 +19,16 @@ use sqlx::{Row, Sqlite, Transaction};
 use sqlx::Connection as _;
 
 use crate::authority::errors::{ControlPlaneError, PolicyDeniedError};
-use crate::control_plane::connections::Connection;
-use crate::control_plane::rows::StoredRow;
-use uuid::Uuid;
 use crate::authority::models::{Principal, Scope};
+use crate::control_plane::connections::Connection;
 use crate::control_plane::executions::{
     replay_cached_execution, replay_claimed_execution, summarize_agent_runs,
 };
 use crate::control_plane::models::{
     AlertConfiguration, OrganizationPolicy, RetentionPolicy, SandboxRecord,
 };
+use crate::control_plane::rows::StoredRow;
+use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -1340,10 +1340,9 @@ impl ControlPlaneStore {
         organization_id: &str,
         timestamp: Option<&str>,
     ) -> Result<Value> {
-        let (when, hour_start, day_start) = crate::control_plane::policy::spend_window_starts(
-            timestamp.unwrap_or(&now()),
-        )
-        .ok_or_else(|| invalid("invalid timestamp"))?;
+        let (when, hour_start, day_start) =
+            crate::control_plane::policy::spend_window_starts(timestamp.unwrap_or(&now()))
+                .ok_or_else(|| invalid("invalid timestamp"))?;
         let policy = self.get_policy(organization_id).await?;
         let mut conn = self.immediate().await?;
         let mut tx = self.begin(&mut conn).await?;

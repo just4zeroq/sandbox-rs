@@ -208,14 +208,7 @@ pub fn api_options(configuration: &ServerConfiguration) -> ApiOptions {
 }
 
 /// Open the SQLite control-plane store named by the configuration.
-pub async fn open_store(
-    configuration: &ServerConfiguration,
-) -> anyhow::Result<ControlPlaneStore> {
-    if configuration.database_url.is_some() {
-        anyhow::bail!(
-            "BESPOKE_CONTROL_PLANE_DATABASE_URL requires the PostgreSQL store, which this build does not provide"
-        );
-    }
+pub async fn open_store(configuration: &ServerConfiguration) -> anyhow::Result<ControlPlaneStore> {
     let pool = SqlitePoolOptions::new()
         .max_connections(16)
         .connect_with(
@@ -225,12 +218,25 @@ pub async fn open_store(
         )
         .await?;
     let store = ControlPlaneStore::with_pepper(pool, configuration.key_pepper.clone());
-    store.migrate().await.map_err(|error| anyhow::anyhow!(error.message))?;
+    store
+        .migrate()
+        .await
+        .map_err(|error| anyhow::anyhow!(error.message))?;
     Ok(store)
 }
 
 /// Run the HTTP server until shutdown.
+///
+/// `BESPOKE_CONTROL_PLANE_DATABASE_URL` selects PostgreSQL, exactly as the
+/// reference's entry point does; without it the SQLite file is used.
 pub async fn serve(configuration: ServerConfiguration) -> anyhow::Result<()> {
+    if let Some(url) = configuration.database_url.clone() {
+        return serve_postgres(configuration, url).await;
+    }
+    serve_sqlite(configuration).await
+}
+
+async fn serve_sqlite(configuration: ServerConfiguration) -> anyhow::Result<()> {
     let store = open_store(&configuration).await?;
     let authority: Arc<dyn AuthorityStore> = Arc::new(store.clone());
     // Several instances may share one database, so the watchdog holds a
@@ -252,6 +258,51 @@ pub async fn serve(configuration: ServerConfiguration) -> anyhow::Result<()> {
     }
     let app = app.layer(tower_http::trace::TraceLayer::new_for_http());
 
+    let address = format!("{}:{}", configuration.host, configuration.port);
+    let listener = tokio::net::TcpListener::bind(&address).await?;
+    println!("sandbox-server listening on http://{address}");
+    axum::serve(listener, app).await?;
+    service.close().await;
+    Ok(())
+}
+
+/// Run the server on one shared PostgreSQL database.
+///
+/// Several instances may serve the same database: every claim in the store is
+/// decided by a row lock, and the watchdog holds a fenced lease before it acts.
+async fn serve_postgres(configuration: ServerConfiguration, url: String) -> anyhow::Result<()> {
+    use crate::common::coordination::{LeaseCoordinator, PostgresLeaseCoordinator};
+    use crate::control_plane::interfaces::SandboxStore;
+    use crate::control_plane::postgres_store::PostgresStore;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&url)
+        .await?;
+    let store = Arc::new(
+        PostgresStore::connect(pool.clone(), &configuration.key_pepper)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+    );
+    if std::env::var("SANDBOX_JOB_HMAC_SECRET").is_ok() {
+        anyhow::bail!(
+            "SANDBOX_JOB_HMAC_SECRET needs the PostgreSQL hosted-job repository, which this build does not provide"
+        );
+    }
+    let authority: Arc<dyn AuthorityStore> = Arc::clone(&store) as Arc<dyn AuthorityStore>;
+    let lease = PostgresLeaseCoordinator::new(pool)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut options = control_plane_options(&configuration);
+    options.lease_coordinator = Some(Arc::new(lease) as Arc<dyn LeaseCoordinator>);
+    let sandbox_store: Arc<dyn SandboxStore> = Arc::clone(&store) as Arc<dyn SandboxStore>;
+    let service = ControlPlaneService::new(sandbox_store, authority, options)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    service.start_supervision().await;
+
+    let app = create_app(Arc::clone(&service), api_options(&configuration))
+        .layer(tower_http::trace::TraceLayer::new_for_http());
     let address = format!("{}:{}", configuration.host, configuration.port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("sandbox-server listening on http://{address}");
@@ -291,8 +342,8 @@ async fn build_jobs_router(
         job_lifetime: None,
         expose_provider_resource_id: false,
     };
-    let (router, _service) =
-        jobs_app(authority, repository, configuration).map_err(|message| anyhow::anyhow!(message))?;
+    let (router, _service) = jobs_app(authority, repository, configuration)
+        .map_err(|message| anyhow::anyhow!(message))?;
     Ok(Some(router))
 }
 
@@ -325,11 +376,8 @@ mod tests {
         assert!(unset.contains("BESPOKE_ALLOWED_BACKENDS"));
 
         assert!(
-            allowed_backends_from_environment(&environ(&[(
-                "BESPOKE_ALLOWED_BACKENDS",
-                " , , "
-            )]))
-            .is_err()
+            allowed_backends_from_environment(&environ(&[("BESPOKE_ALLOWED_BACKENDS", " , , ")]))
+                .is_err()
         );
 
         assert_eq!(
@@ -344,8 +392,8 @@ mod tests {
 
     #[test]
     fn required_secrets_fail_closed() {
-        let missing_pepper = configuration_from_environment(&BTreeMap::new())
-            .expect_err("pepper is required");
+        let missing_pepper =
+            configuration_from_environment(&BTreeMap::new()).expect_err("pepper is required");
         assert!(missing_pepper.contains("BESPOKE_API_KEY_PEPPER"));
 
         let missing_token = configuration_from_environment(&environ(&[
@@ -378,7 +426,10 @@ mod tests {
         assert_eq!(configuration.customer_markup, Decimal::ONE);
 
         let options = control_plane_options(&configuration);
-        assert_eq!(options.allowed_backends, Some(vec!["daytona".to_string(), "e2b".to_string()]));
+        assert_eq!(
+            options.allowed_backends,
+            Some(vec!["daytona".to_string(), "e2b".to_string()])
+        );
         assert!(!options.destroy_on_close);
         assert!(options.idle_timeout_secs.is_none());
         assert!(options.provenance_key.is_some());
@@ -392,14 +443,21 @@ mod tests {
             ("UNRELATED_SECRET", "ignored"),
         ]));
         assert_eq!(
-            settings.get("daytona").and_then(|item| item.get("DAYTONA_API_KEY")),
+            settings
+                .get("daytona")
+                .and_then(|item| item.get("DAYTONA_API_KEY")),
             Some(&"daytona-key".to_string())
         );
         assert_eq!(
-            settings.get("modal").and_then(|item| item.get("MODAL_TOKEN_SECRET")),
+            settings
+                .get("modal")
+                .and_then(|item| item.get("MODAL_TOKEN_SECRET")),
             Some(&String::new())
         );
-        assert_eq!(settings.get("e2b").and_then(|item| item.get("E2B_API_KEY")), Some(&String::new()));
+        assert_eq!(
+            settings.get("e2b").and_then(|item| item.get("E2B_API_KEY")),
+            Some(&String::new())
+        );
         assert_eq!(settings.len(), PROVIDER_ENVIRONMENT.len());
     }
 }

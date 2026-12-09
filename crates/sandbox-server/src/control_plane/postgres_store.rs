@@ -4172,34 +4172,19 @@ mod postgres_tests {
     use std::collections::BTreeMap;
 
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
 
     use super::*;
+    use crate::common::postgres::test_support::{TestDatabase, test_database};
     use crate::control_plane::interfaces::{SandboxRecordStore, SandboxStore};
 
-    /// These tests recreate the same schema, so they run one at a time.
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
-        let url = std::env::var("SANDBOX_TEST_DATABASE_URL").ok()?;
-        let guard = TEST_LOCK.lock().await;
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await
-            .expect("connect to the test database");
-        sqlx::query("DROP SCHEMA IF EXISTS public CASCADE")
-            .execute(&pool)
-            .await
-            .expect("drop schema");
-        sqlx::query("CREATE SCHEMA public")
-            .execute(&pool)
-            .await
-            .expect("create schema");
-        let store = PostgresStore::connect(pool, "pepper")
+    /// The test database is shared with the other PostgreSQL suites, so each
+    /// test starts from an empty schema and holds the lock until it ends.
+    async fn store() -> Option<(PostgresStore, TestDatabase)> {
+        let database = test_database().await?;
+        let store = PostgresStore::connect(database.pool.clone(), "pepper")
             .await
             .expect("build the store");
-        Some((store, guard))
+        Some((store, database))
     }
 
     async fn organization(store: &PostgresStore) -> String {
@@ -4691,5 +4676,97 @@ mod postgres_tests {
             .await
             .expect("count");
         assert_eq!(count, 0);
+    }
+}
+
+/// The composite is also the authority: the jobs API takes one of these.
+#[async_trait]
+impl crate::authority::interfaces::AuthorityStore for PostgresStore {
+    async fn create_organization(
+        &self,
+        name: &str,
+    ) -> std::result::Result<crate::authority::models::Organization, ControlPlaneError> {
+        self.authority
+            .create_organization(name)
+            .await
+            .map_err(authority_error)
+    }
+
+    async fn get_organization(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<crate::authority::models::Organization>, ControlPlaneError>
+    {
+        self.authority
+            .get_organization(id)
+            .await
+            .map_err(authority_error)
+    }
+
+    async fn issue_api_key(
+        &self,
+        organization_id: &str,
+        name: &str,
+        scopes: &[Scope],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> std::result::Result<(crate::authority::models::IssuedAPIKey, String), ControlPlaneError>
+    {
+        let scopes: Vec<String> = scopes.iter().map(|scope| scope.as_str().into()).collect();
+        let expires_at = expires_at.map(isoformat);
+        self.authority
+            .issue_api_key(organization_id, name, &scopes, expires_at.as_deref())
+            .await
+            .map_err(authority_error)
+    }
+
+    async fn authenticate(
+        &self,
+        secret: &str,
+    ) -> std::result::Result<Principal, ControlPlaneError> {
+        self.authority
+            .authenticate(secret)
+            .await
+            .map_err(authority_error)
+    }
+
+    async fn revoke_api_key(
+        &self,
+        organization_id: &str,
+        key_id: &str,
+    ) -> std::result::Result<(), ControlPlaneError> {
+        self.authority
+            .revoke_api_key(organization_id, key_id)
+            .await
+            .map_err(authority_error)
+    }
+
+    async fn list_api_keys(
+        &self,
+        organization_id: &str,
+    ) -> std::result::Result<Vec<crate::authority::models::IssuedAPIKey>, ControlPlaneError> {
+        self.authority
+            .list_api_keys(organization_id)
+            .await
+            .map_err(authority_error)
+    }
+
+    async fn record_audit(
+        &self,
+        event: crate::authority::models::AuditEvent,
+    ) -> std::result::Result<(), ControlPlaneError> {
+        crate::authority::interfaces::AuthorityStore::record_audit(&self.authority, event).await
+    }
+}
+
+#[async_trait]
+impl crate::authority::interfaces::SeedableAuthorityStore for PostgresStore {
+    async fn ensure_organization(
+        &self,
+        name: &str,
+    ) -> std::result::Result<crate::authority::models::Organization, ControlPlaneError> {
+        self.authority
+            .ensure_organization(name)
+            .await
+            .map_err(authority_error)
     }
 }

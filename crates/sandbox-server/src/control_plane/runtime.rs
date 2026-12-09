@@ -124,7 +124,11 @@ pub trait SandboxRuntime: Send + Sync {
 /// `Sandbox(backend, **config)` is asynchronous in Rust, so the factory
 /// returns a boxed future instead of a plain result.
 pub type RuntimeFactory = Arc<
-    dyn Fn(String, Value) -> futures::future::BoxFuture<'static, Result<Arc<dyn SandboxRuntime>, SandboxError>>
+    dyn Fn(
+            String,
+            Value,
+        )
+            -> futures::future::BoxFuture<'static, Result<Arc<dyn SandboxRuntime>, SandboxError>>
         + Send
         + Sync,
 >;
@@ -154,7 +158,10 @@ pub fn sandbox_options(config: &Value) -> Result<sandbox::sandbox::SandboxOption
     options.disk_mb = config.get("disk_mb").and_then(Value::as_i64);
     options.gpu = config.get("gpu").and_then(Value::as_str).map(String::from);
     options.timeout_secs = config.get("timeout_secs").and_then(Value::as_i64);
-    options.image = config.get("image").and_then(Value::as_str).map(String::from);
+    options.image = config
+        .get("image")
+        .and_then(Value::as_str)
+        .map(String::from);
     options.dockerfile = config
         .get("dockerfile")
         .and_then(Value::as_str)
@@ -179,7 +186,10 @@ pub fn sandbox_options(config: &Value) -> Result<sandbox::sandbox::SandboxOption
         .get("git_repo")
         .and_then(Value::as_str)
         .map(String::from);
-    options.git_ref = config.get("git_ref").and_then(Value::as_str).map(String::from);
+    options.git_ref = config
+        .get("git_ref")
+        .and_then(Value::as_str)
+        .map(String::from);
     options.allow_internet = config.get("allow_internet").and_then(Value::as_bool);
     options.docker = config
         .get("docker")

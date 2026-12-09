@@ -541,7 +541,9 @@ impl AttachmentRepository {
         metadata: &(i64, String, String, String),
     ) -> Result<(), AttachmentError> {
         let tx = sqlite(connection)?;
-        let existing = self.load_binding(Connection::Sqlite(&mut *tx), binding_id).await?;
+        let existing = self
+            .load_binding(Connection::Sqlite(&mut *tx), binding_id)
+            .await?;
         if let Some(row) = existing {
             let same_active = row.version == metadata.0
                 && row.backend == metadata.1
@@ -1023,10 +1025,8 @@ pub struct AttachmentCoordinator {
 ///
 /// The callback must perform local bookkeeping only, without provider I/O or
 /// database commits. This closes the resolve-to-install termination gap.
-pub type InstallFn<'a> = dyn Fn(&Arc<dyn SandboxRuntime>, &AttachmentRecord, &Arc<ProviderBinding>)
-    + Send
-    + Sync
-    + 'a;
+pub type InstallFn<'a> =
+    dyn Fn(&Arc<dyn SandboxRuntime>, &AttachmentRecord, &Arc<ProviderBinding>) + Send + Sync + 'a;
 
 impl AttachmentCoordinator {
     pub fn new(
