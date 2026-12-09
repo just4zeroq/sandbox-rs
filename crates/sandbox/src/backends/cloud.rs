@@ -233,15 +233,8 @@ impl CloudClient {
         let semantics = Provider::parse(name).ok_or_else(|| {
             constructors::backend_not_installed(format!("Unknown HTTP backend '{name}'"))
         })?;
-        for env in provider.credential_env {
-            if std::env::var(env).is_err() && *env != "GOOGLE_APPLICATION_CREDENTIALS" {
-                return Err(constructors::backend_not_installed(format!(
-                    "Backend '{}' requires environment variable {}",
-                    provider.name, env
-                ))
-                .backend(provider.name));
-            }
-        }
+        // The reference constructs its clients without contacting the
+        // provider and only asks for credentials at operation time.
         let base_url = std::env::var(provider.base_url_env)
             .unwrap_or_else(|_| provider.default_base_url.to_string());
         let http = reqwest::Client::builder()
@@ -347,6 +340,7 @@ impl SandboxBackendClient for CloudClient {
                 .backend(self.semantics.as_str())
                 .op("create"));
         }
+        provider_semantics::require_credentials(self.semantics, "create")?;
         provider_semantics::validate_create(self.semantics, config)?;
         let mut payload = Map::new();
         if let Some(image) = &config.image {
@@ -422,6 +416,7 @@ impl SandboxBackendClient for CloudClient {
                 .backend(self.semantics.as_str())
                 .op("resume"));
         }
+        provider_semantics::require_credentials(self.semantics, "resume")?;
         provider_semantics::validate_resume_state(self.semantics, data)?;
         let sandbox_id = provider_semantics::state_id_key(self.semantics);
         let sandbox_id = data

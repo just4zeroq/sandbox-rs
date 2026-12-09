@@ -501,6 +501,40 @@ pub fn validate_create(provider: Provider, config: &SandboxConfig) -> Result<(),
     Ok(())
 }
 
+/// Check credentials at operation time, as the reference does. Constructing
+/// a client never requires an environment variable; only create/resume do.
+/// Most providers raise Authentication; RunPod raises Configuration.
+pub fn require_credentials(provider: Provider, op: &str) -> Result<(), SandboxError> {
+    for env in provider.required_env() {
+        // GCP Batch uses Application Default Credentials from the SDK; the
+        // environment variable is optional there.
+        if *env == "GOOGLE_APPLICATION_CREDENTIALS" {
+            continue;
+        }
+        // BOXD_ORG is read by boxd's SDK at call time, not by our transport.
+        if *env == "BOXD_ORG" {
+            continue;
+        }
+        if std::env::var(env)
+            .map(|value| value.is_empty())
+            .unwrap_or(true)
+        {
+            let message = if provider == Provider::Runpod {
+                format!("RUNPOD_API_KEY is required for the RunPod backend")
+            } else {
+                format!("{env} environment variable is not set")
+            };
+            let error = if provider == Provider::Runpod {
+                constructors::config(message)
+            } else {
+                constructors::config(message).code(ErrorCode::Authentication)
+            };
+            return Err(error.backend(provider.as_str()).op(op));
+        }
+    }
+    Ok(())
+}
+
 /// The session state keys that only exist for some providers. The reference
 /// carries these across resume because the remote sandbox does not hold them.
 pub fn carried_state_keys(provider: Provider) -> &'static [&'static str] {
@@ -605,6 +639,35 @@ mod tests {
         assert!(Provider::GcpBatch.unsupported_create().is_some());
         assert!(Provider::E2B.unsupported_snapshot().is_some());
         assert!(Provider::Modal.unsupported_snapshot().is_none());
+    }
+
+    #[test]
+    fn credentials_are_required_at_operation_time_not_construction() {
+        // Construction never reads the environment.
+        assert!(super::super::cloud::provider_for("novita").is_some());
+        // SAFETY: no other test in this crate reads NOVITA_API_KEY.
+        unsafe { std::env::remove_var("NOVITA_API_KEY") };
+        let error = require_credentials(Provider::Novita, "create")
+            .err()
+            .expect("missing key");
+        assert_eq!(error.code, ErrorCode::Authentication);
+        assert_eq!(
+            error.message,
+            "NOVITA_API_KEY environment variable is not set"
+        );
+        assert_eq!(error.op.as_deref(), Some("create"));
+
+        // SAFETY: no other test in this crate reads RUNPOD_API_KEY.
+        unsafe { std::env::remove_var("RUNPOD_API_KEY") };
+        let error = require_credentials(Provider::Runpod, "authenticate")
+            .err()
+            .expect("missing key");
+        assert_eq!(error.code, ErrorCode::Configuration);
+        assert_eq!(
+            error.message,
+            "RUNPOD_API_KEY is required for the RunPod backend"
+        );
+        assert!(require_credentials(Provider::GcpBatch, "create").is_ok());
     }
 
     #[test]
