@@ -124,6 +124,14 @@ impl Provider {
         }
     }
 
+    /// A port the provider reserves for its own control plane.
+    pub fn reserved_port(self) -> Option<i32> {
+        match self {
+            Provider::Tensorlake => Some(9501),
+            _ => None,
+        }
+    }
+
     /// A native handle is impossible for providers driven only over REST.
     pub fn unsupported_native(self) -> Option<&'static str> {
         match self {

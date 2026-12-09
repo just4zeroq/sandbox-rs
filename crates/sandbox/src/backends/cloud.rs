@@ -619,6 +619,15 @@ impl SandboxBackendSession for CloudSession {
     }
 
     async fn expose_port(&self, port: i32) -> Result<ExposedPort, SandboxError> {
+        if let Some(reserved) = self.client.semantics.reserved_port() {
+            if port == reserved {
+                return Err(constructors::config(format!(
+                    "Tensorlake reserves port {reserved} for sandbox management; it cannot be exposed"
+                ))
+                .backend(self.client.semantics.as_str())
+                .op("expose_port"));
+            }
+        }
         let value = self
             .client
             .request_json(
@@ -823,6 +832,17 @@ mod tests {
         assert!(e2b.expose_port && e2b.network_modes.is_empty());
         let tensorlake = provider_for("tensorlake").expect("tensorlake").caps;
         assert_eq!(tensorlake.snapshot_kinds.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tensorlake_refuses_its_management_port() {
+        let error = session("tensorlake")
+            .expose_port(9501)
+            .await
+            .err()
+            .expect("reserved port");
+        assert_eq!(error.code, ErrorCode::Configuration);
+        assert_eq!(error.op.as_deref(), Some("expose_port"));
     }
 
     #[tokio::test]
