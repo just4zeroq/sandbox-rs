@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
+use crate::control_plane::accounting::Accounting;
 use crate::control_plane::attachments::{
     AttachmentDescriptor, AttachmentError, AttachmentRecord, AttachmentRepository, SandboxAuthority,
     StoredBinding,
@@ -1767,7 +1768,7 @@ impl SandboxStore for ControlPlaneStore {
         pricing_source: &str,
         timestamp: &str,
     ) -> Result<bool> {
-        ControlPlaneStore::record_lifecycle_cost(
+        Accounting::record_lifecycle_cost(
             self,
             organization_id,
             sandbox_id,
@@ -1793,7 +1794,7 @@ impl SandboxStore for ControlPlaneStore {
         now: Option<DateTime<Utc>>,
         diagnostics: &mut BTreeMap<String, bool>,
     ) -> Result<bool> {
-        ControlPlaneStore::reconcile_provider_observation(
+        Accounting::reconcile_provider_observation(
             self,
             organization_id,
             sandbox_id,

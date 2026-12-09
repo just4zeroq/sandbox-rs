@@ -3,20 +3,19 @@
 //! A faithful port of `control_plane/accounting.py`: `LifecycleAccounting`
 //! decides which evidence is stale, contradictory or a replay, how a sandbox's
 //! lifecycle follows it, and how cost is posted to the ledger. The storage
-//! primitives below are the ones `store.py` supplies for SQLite, each against
-//! the transaction handle this module opened, so every backend shares one copy
-//! of the billing rules.
+//! primitives are the ones each store supplies (`store.py` for SQLite,
+//! `store_postgres.py` for PostgreSQL), each against the transaction handle
+//! this module opened, so every backend shares one copy of the billing rules.
 
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rust_decimal::Decimal;
 use sqlx::Row;
-use sqlx::Sqlite;
-use sqlx::pool::PoolConnection;
-use sqlx::sqlite::SqliteConnection;
 
 use crate::authority::errors::ControlPlaneError;
+use crate::control_plane::connections::{Connection, OwnedConnection};
 use crate::control_plane::reconciliation::{
     ProviderObservation, isoformat, normalize_observation, provider_timestamp,
 };
@@ -53,21 +52,21 @@ fn seconds_of(duration: ChronoDuration) -> Decimal {
 }
 
 #[derive(Debug, Clone)]
-struct SandboxRow {
-    backend: String,
-    status: String,
-    provider_resource_id: Option<String>,
-    provider_uid: Option<String>,
-    resource_hold: bool,
-    provider_missing: bool,
-    last_provider_observed_at: Option<String>,
-    provisioning_at: Option<String>,
-    created_at: String,
-    hourly_rate_usd: String,
-    pricing_source: String,
-    failed_at: Option<String>,
-    terminated_at: Option<String>,
-    destroyed_at: Option<String>,
+pub(crate) struct SandboxRow {
+    pub(crate) backend: String,
+    pub(crate) status: String,
+    pub(crate) provider_resource_id: Option<String>,
+    pub(crate) provider_uid: Option<String>,
+    pub(crate) resource_hold: bool,
+    pub(crate) provider_missing: bool,
+    pub(crate) last_provider_observed_at: Option<String>,
+    pub(crate) provisioning_at: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) hourly_rate_usd: String,
+    pub(crate) pricing_source: String,
+    pub(crate) failed_at: Option<String>,
+    pub(crate) terminated_at: Option<String>,
+    pub(crate) destroyed_at: Option<String>,
 }
 
 impl SandboxRow {
@@ -85,173 +84,97 @@ impl SandboxRow {
 }
 
 #[derive(Debug, Clone)]
-struct CostRow {
-    billable_seconds: String,
-    estimated_cost_usd: String,
-    provider_reported_cost_usd: Option<String>,
-    effective_cost_usd: String,
-    customer_cost_usd: String,
-    currency: String,
-    pricing_source: String,
-    cost_state: String,
-    updated_at: String,
+pub(crate) struct CostRow {
+    pub(crate) billable_seconds: String,
+    pub(crate) estimated_cost_usd: String,
+    pub(crate) provider_reported_cost_usd: Option<String>,
+    pub(crate) effective_cost_usd: String,
+    pub(crate) customer_cost_usd: String,
+    pub(crate) currency: String,
+    pub(crate) pricing_source: String,
+    pub(crate) cost_state: String,
+    pub(crate) updated_at: String,
 }
 
 /// One `lifecycle_ledger_entries` row: `(observation_id, provider_delta,
 /// customer_delta, cost_state, created_at, billable_seconds_delta)`.
-struct LedgerEntry {
-    observation_id: String,
-    provider_delta_usd: String,
-    customer_delta_usd: String,
-    cost_state: String,
-    created_at: String,
-    billable_seconds_delta: String,
+pub(crate) struct LedgerEntry {
+    pub(crate) observation_id: String,
+    pub(crate) provider_delta_usd: String,
+    pub(crate) customer_delta_usd: String,
+    pub(crate) cost_state: String,
+    pub(crate) created_at: String,
+    pub(crate) billable_seconds_delta: String,
 }
 
 /// The `lifecycle_costs` row after `sandbox_id` and `organization_id`.
-struct CostWrite {
-    billable_seconds: String,
-    estimated_cost_usd: String,
-    provider_reported_cost_usd: Option<String>,
-    effective_cost_usd: String,
-    customer_cost_usd: String,
-    currency: String,
-    pricing_source: String,
-    cost_state: String,
-    updated_at: String,
+pub(crate) struct CostWrite {
+    pub(crate) billable_seconds: String,
+    pub(crate) estimated_cost_usd: String,
+    pub(crate) provider_reported_cost_usd: Option<String>,
+    pub(crate) effective_cost_usd: String,
+    pub(crate) customer_cost_usd: String,
+    pub(crate) currency: String,
+    pub(crate) pricing_source: String,
+    pub(crate) cost_state: String,
+    pub(crate) updated_at: String,
 }
 
-struct CostRequest<'a> {
-    organization_id: &'a str,
-    sandbox_id: &'a str,
-    observation_id: &'a str,
-    billable_seconds: Decimal,
-    estimated_cost_usd: Decimal,
-    provider_reported_cost_usd: Option<Decimal>,
-    customer_markup: Decimal,
-    currency: &'a str,
-    pricing_source: &'a str,
-    timestamp: &'a str,
+pub(crate) struct CostRequest<'a> {
+    pub(crate) organization_id: &'a str,
+    pub(crate) sandbox_id: &'a str,
+    pub(crate) observation_id: &'a str,
+    pub(crate) billable_seconds: Decimal,
+    pub(crate) estimated_cost_usd: Decimal,
+    pub(crate) provider_reported_cost_usd: Option<Decimal>,
+    pub(crate) customer_markup: Decimal,
+    pub(crate) currency: &'a str,
+    pub(crate) pricing_source: &'a str,
+    pub(crate) timestamp: &'a str,
 }
 
-impl ControlPlaneStore {
-    // -- storage primitives -------------------------------------------------
+/// A connection handle for the other backend is a wiring error, not a request.
+fn backend_mismatch(
+    error: crate::control_plane::connections::ConnectionMismatch,
+) -> ControlPlaneError {
+    ControlPlaneError::new(500, "connection_mismatch", error.to_string())
+}
+
+#[async_trait]
+pub(crate) trait Accounting: Send + Sync {
+    // -- storage primitives, one implementation per backend ------------------
 
     /// Yield a transaction handle, reserving the write lock when `immediate`.
-    async fn accounting_connection(&self, immediate: bool) -> Result<PoolConnection<Sqlite>> {
-        let mut conn = self.immediate().await?;
-        let statement = if immediate {
-            "BEGIN IMMEDIATE"
-        } else {
-            "BEGIN"
-        };
-        sqlx::query(statement)
-            .execute(&mut *conn)
-            .await
-            .map_err(db)?;
-        Ok(conn)
-    }
+    async fn begin_accounting(&self, immediate: bool) -> Result<OwnedConnection>;
 
-    async fn commit_connection(&self, conn: &mut PoolConnection<Sqlite>) -> Result<()> {
-        sqlx::query("COMMIT")
-            .execute(&mut **conn)
-            .await
-            .map_err(db)?;
-        Ok(())
-    }
-
-    async fn rollback_connection(&self, conn: &mut PoolConnection<Sqlite>) {
-        let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
-    }
-
+    /// The sandbox row as billing sees it, locked for the transaction.
     async fn sandbox_row(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
-    ) -> Result<Option<SandboxRow>> {
-        let row = sqlx::query("SELECT * FROM sandboxes WHERE id = ? AND organization_id = ?")
-            .bind(sandbox_id)
-            .bind(organization_id)
-            .fetch_optional(conn)
-            .await
-            .map_err(db)?;
-        Ok(row.map(|row| SandboxRow {
-            backend: row.get("backend"),
-            status: row.get("status"),
-            provider_resource_id: row.get("provider_resource_id"),
-            provider_uid: row.get("provider_uid"),
-            resource_hold: row.get::<Option<i64>, _>("resource_hold").unwrap_or(0) != 0,
-            provider_missing: row.get::<Option<i64>, _>("provider_missing").unwrap_or(0) != 0,
-            last_provider_observed_at: row.get("last_provider_observed_at"),
-            provisioning_at: row.get("provisioning_at"),
-            created_at: row.get("created_at"),
-            hourly_rate_usd: row.get("hourly_rate_usd"),
-            pricing_source: row.get("pricing_source"),
-            failed_at: row.get("failed_at"),
-            terminated_at: row.get("terminated_at"),
-            destroyed_at: row.get("destroyed_at"),
-        }))
-    }
+    ) -> Result<Option<SandboxRow>>;
 
     /// `(status, observed_at)` of every stored provider observation.
     async fn provider_observations(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         sandbox_id: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let rows = sqlx::query(
-            "SELECT status, observed_at FROM provider_observations WHERE sandbox_id = ?",
-        )
-        .bind(sandbox_id)
-        .fetch_all(conn)
-        .await
-        .map_err(db)?;
-        Ok(rows
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("status"),
-                    row.get::<String, _>("observed_at"),
-                )
-            })
-            .collect())
-    }
+    ) -> Result<Vec<(String, String)>>;
 
     /// Whether a provider or lifecycle observation has this identity.
     async fn observation_identity_used(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         sandbox_id: &str,
         observation_id: &str,
-    ) -> Result<bool> {
-        let provider = sqlx::query(
-            "SELECT 1 FROM provider_observations WHERE sandbox_id = ? AND observation_id = ?",
-        )
-        .bind(sandbox_id)
-        .bind(observation_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(db)?;
-        if provider.is_some() {
-            return Ok(true);
-        }
-        let lifecycle = sqlx::query(
-            "SELECT 1 FROM lifecycle_observations WHERE sandbox_id = ? AND observation_id = ?",
-        )
-        .bind(sandbox_id)
-        .bind(observation_id)
-        .fetch_optional(conn)
-        .await
-        .map_err(db)?;
-        Ok(lifecycle.is_some())
-    }
+    ) -> Result<bool>;
 
     /// Insert one observation; `false` when its identity is taken.
     #[allow(clippy::type_complexity)]
     async fn insert_provider_observation(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         values: (
             &str,
             &str,
@@ -263,50 +186,13 @@ impl ControlPlaneStore {
             &str,
             bool,
         ),
-    ) -> Result<bool> {
-        let (
-            organization_id,
-            sandbox_id,
-            observation_id,
-            provider_resource_id,
-            status,
-            observed_at,
-            provider_cost_usd,
-            currency,
-            missing,
-        ) = values;
-        let id = new_id("obs");
-        let inserted = sqlx::query(
-            "INSERT INTO provider_observations(
-               id, organization_id, sandbox_id, observation_id,
-               provider_resource_id, status, observed_at,
-               provider_cost_usd, currency, missing
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(organization_id)
-        .bind(sandbox_id)
-        .bind(observation_id)
-        .bind(provider_resource_id)
-        .bind(status)
-        .bind(observed_at)
-        .bind(provider_cost_usd)
-        .bind(currency)
-        .bind(i64::from(missing))
-        .execute(conn)
-        .await;
-        match inserted {
-            Ok(_) => Ok(true),
-            Err(sqlx::Error::Database(err)) if err.is_unique_violation() => Ok(false),
-            Err(err) => Err(db(err)),
-        }
-    }
+    ) -> Result<bool>;
 
     /// Move the watermark and lifecycle; return the rows changed.
     #[allow(clippy::too_many_arguments)]
     async fn update_observed_lifecycle(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         observed_at: &str,
@@ -314,170 +200,46 @@ impl ControlPlaneStore {
         normalized: Option<&str>,
         observed_state: Option<&str>,
         provider_uid: Option<&str>,
-    ) -> Result<i64> {
-        let result = sqlx::query(
-            "UPDATE sandboxes SET last_provider_observed_at=?,
-               provider_missing=?, status=COALESCE(?, status),
-               observed_state=COALESCE(?, observed_state),
-               provider_uid=COALESCE(provider_uid, ?),
-               resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
-               provisioning_at=CASE WHEN ? = 'creating' THEN COALESCE(provisioning_at, ?) ELSE provisioning_at END,
-               running_at=CASE WHEN ? = 'running' THEN COALESCE(running_at, ?) ELSE running_at END,
-               stopping_at=CASE WHEN ? = 'stopping' THEN COALESCE(stopping_at, ?) ELSE stopping_at END,
-               failed_at=CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
-               terminated_at=CASE WHEN ? = 'destroyed' THEN ? ELSE terminated_at END,
-               version=version+1
-               WHERE id=? AND organization_id=?",
-        )
-        .bind(observed_at)
-        .bind(i64::from(missing))
-        .bind(normalized)
-        .bind(observed_state)
-        .bind(provider_uid)
-        .bind(normalized)
-        .bind(normalized)
-        .bind(observed_at)
-        .bind(normalized)
-        .bind(observed_at)
-        .bind(normalized)
-        .bind(observed_at)
-        .bind(normalized)
-        .bind(observed_at)
-        .bind(normalized)
-        .bind(observed_at)
-        .bind(sandbox_id)
-        .bind(organization_id)
-        .execute(conn)
-        .await
-        .map_err(db)?;
-        Ok(result.rows_affected() as i64)
-    }
+    ) -> Result<i64>;
 
+    /// Tombstone the attachment in this transaction.
+    async fn invalidate_attachment(
+        &self,
+        conn: &mut Connection<'_>,
+        sandbox_id: &str,
+    ) -> Result<()>;
+
+    /// The `lifecycle_costs` row for a sandbox, if it has one.
     async fn lifecycle_cost_row(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
-    ) -> Result<Option<CostRow>> {
-        let row = sqlx::query(
-            "SELECT billable_seconds, estimated_cost_usd,
-                   provider_reported_cost_usd, effective_cost_usd,
-                   customer_cost_usd, currency, pricing_source, cost_state,
-                   updated_at
-            FROM lifecycle_costs WHERE sandbox_id = ? AND organization_id = ?",
-        )
-        .bind(sandbox_id)
-        .bind(organization_id)
-        .fetch_optional(conn)
-        .await
-        .map_err(db)?;
-        Ok(row.map(|row| CostRow {
-            billable_seconds: row.get("billable_seconds"),
-            estimated_cost_usd: row.get("estimated_cost_usd"),
-            provider_reported_cost_usd: row.get("provider_reported_cost_usd"),
-            effective_cost_usd: row.get("effective_cost_usd"),
-            customer_cost_usd: row.get("customer_cost_usd"),
-            currency: row.get("currency"),
-            pricing_source: row.get("pricing_source"),
-            cost_state: row.get("cost_state"),
-            updated_at: row.get("updated_at"),
-        }))
-    }
+    ) -> Result<Option<CostRow>>;
 
     /// Reserve a cost observation identity; `false` when it is taken.
     async fn claim_lifecycle_observation(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         sandbox_id: &str,
         observation_id: &str,
-    ) -> Result<bool> {
-        let inserted = sqlx::query("INSERT INTO lifecycle_observations VALUES (?, ?)")
-            .bind(sandbox_id)
-            .bind(observation_id)
-            .execute(conn)
-            .await;
-        match inserted {
-            Ok(_) => Ok(true),
-            Err(sqlx::Error::Database(err)) if err.is_unique_violation() => Ok(false),
-            Err(err) => Err(db(err)),
-        }
-    }
+    ) -> Result<bool>;
 
     /// Post ledger entries, upsert the cost row, stamp the sandbox.
     async fn write_lifecycle_cost(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         entries: &[LedgerEntry],
         cost: &CostWrite,
-    ) -> Result<()> {
-        for entry in entries {
-            let id = new_id("lcl");
-            sqlx::query(
-                "INSERT INTO lifecycle_ledger_entries(
-                    id, organization_id, sandbox_id, observation_id,
-                    provider_delta_usd, customer_delta_usd, cost_state,
-                    created_at, billable_seconds_delta
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(organization_id)
-            .bind(sandbox_id)
-            .bind(&entry.observation_id)
-            .bind(&entry.provider_delta_usd)
-            .bind(&entry.customer_delta_usd)
-            .bind(&entry.cost_state)
-            .bind(&entry.created_at)
-            .bind(&entry.billable_seconds_delta)
-            .execute(&mut *conn)
-            .await
-            .map_err(db)?;
-        }
-        sqlx::query(
-            "INSERT INTO lifecycle_costs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(sandbox_id) DO UPDATE SET
-                billable_seconds=excluded.billable_seconds,
-                estimated_cost_usd=excluded.estimated_cost_usd,
-                provider_reported_cost_usd=excluded.provider_reported_cost_usd,
-                effective_cost_usd=excluded.effective_cost_usd,
-                customer_cost_usd=excluded.customer_cost_usd,
-                currency=excluded.currency, pricing_source=excluded.pricing_source,
-                cost_state=excluded.cost_state, updated_at=excluded.updated_at",
-        )
-        .bind(sandbox_id)
-        .bind(organization_id)
-        .bind(&cost.billable_seconds)
-        .bind(&cost.estimated_cost_usd)
-        .bind(&cost.provider_reported_cost_usd)
-        .bind(&cost.effective_cost_usd)
-        .bind(&cost.customer_cost_usd)
-        .bind(&cost.currency)
-        .bind(&cost.pricing_source)
-        .bind(&cost.cost_state)
-        .bind(&cost.updated_at)
-        .execute(&mut *conn)
-        .await
-        .map_err(db)?;
-        sqlx::query(
-            "UPDATE sandboxes SET cost_state = ?, currency = ?,
-               pricing_source = ? WHERE id = ?",
-        )
-        .bind(&cost.cost_state)
-        .bind(&cost.currency)
-        .bind(&cost.pricing_source)
-        .bind(sandbox_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(db)?;
-        Ok(())
-    }
+    ) -> Result<()>;
 
     // -- shared rules -------------------------------------------------------
 
     /// Persist provider evidence without touching lifecycle or billing.
     #[allow(clippy::too_many_arguments)]
-    pub async fn record_provider_observation(
+    async fn record_provider_observation(
         &self,
         organization_id: &str,
         sandbox_id: &str,
@@ -489,7 +251,8 @@ impl ControlPlaneStore {
         currency: &str,
         missing: bool,
     ) -> Result<bool> {
-        let mut conn = self.accounting_connection(false).await?;
+        let mut owned = self.begin_accounting(false).await?;
+        let mut conn = owned.handle();
         let joined = self
             .insert_owned_observation(
                 &mut conn,
@@ -506,11 +269,11 @@ impl ControlPlaneStore {
             .await;
         match joined {
             Ok(value) => {
-                self.commit_connection(&mut conn).await?;
+                owned.commit().await.map_err(db)?;
                 Ok(value)
             }
             Err(err) => {
-                self.rollback_connection(&mut conn).await;
+                let _ = owned.rollback().await;
                 Err(err)
             }
         }
@@ -521,7 +284,7 @@ impl ControlPlaneStore {
     #[allow(clippy::too_many_arguments)]
     async fn insert_owned_observation(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         observation_id: &str,
@@ -564,7 +327,7 @@ impl ControlPlaneStore {
     /// `diagnostics` reports equal-time lifecycle contradictions as unknown even
     /// when immutable identity replay prevents another insert.
     #[allow(clippy::too_many_arguments)]
-    pub async fn reconcile_provider_observation(
+    async fn reconcile_provider_observation(
         &self,
         organization_id: &str,
         sandbox_id: &str,
@@ -574,7 +337,8 @@ impl ControlPlaneStore {
         now: Option<DateTime<Utc>>,
         diagnostics: &mut BTreeMap<String, bool>,
     ) -> Result<bool> {
-        let mut conn = self.accounting_connection(true).await?;
+        let mut owned = self.begin_accounting(true).await?;
+        let mut conn = owned.handle();
         let joined = self
             .reconcile_observation_joined(
                 &mut conn,
@@ -589,11 +353,11 @@ impl ControlPlaneStore {
             .await;
         match joined {
             Ok(value) => {
-                self.commit_connection(&mut conn).await?;
+                owned.commit().await.map_err(db)?;
                 Ok(value)
             }
             Err(err) => {
-                self.rollback_connection(&mut conn).await;
+                let _ = owned.rollback().await;
                 Err(err)
             }
         }
@@ -602,7 +366,7 @@ impl ControlPlaneStore {
     #[allow(clippy::too_many_arguments)]
     async fn reconcile_observation_joined(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         backend: &str,
@@ -792,7 +556,7 @@ impl ControlPlaneStore {
     }
 
     /// Move a sandbox's lifecycle to follow one provider observation.
-    pub async fn apply_provider_observation(
+    async fn apply_provider_observation(
         &self,
         organization_id: &str,
         sandbox_id: &str,
@@ -801,7 +565,8 @@ impl ControlPlaneStore {
         missing: bool,
         provider_uid: Option<&str>,
     ) -> Result<bool> {
-        let mut conn = self.accounting_connection(true).await?;
+        let mut owned = self.begin_accounting(true).await?;
+        let mut conn = owned.handle();
         let joined = self
             .apply_observation_joined(
                 &mut conn,
@@ -815,11 +580,11 @@ impl ControlPlaneStore {
             .await;
         match joined {
             Ok(value) => {
-                self.commit_connection(&mut conn).await?;
+                owned.commit().await.map_err(db)?;
                 Ok(value)
             }
             Err(err) => {
-                self.rollback_connection(&mut conn).await;
+                let _ = owned.rollback().await;
                 Err(err)
             }
         }
@@ -828,7 +593,7 @@ impl ControlPlaneStore {
     #[allow(clippy::too_many_arguments)]
     async fn apply_observation_joined(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         status: &str,
@@ -919,14 +684,14 @@ impl ControlPlaneStore {
             .as_deref()
             .is_some_and(|value| matches!(value, "stopping" | "destroyed" | "failed"))
         {
-            self.invalidate_attachment_conn(conn, sandbox_id).await?;
+            self.invalidate_attachment(conn, sandbox_id).await?;
         }
         Ok(true)
     }
 
     /// Post one lifecycle cost observation to the ledger.
     #[allow(clippy::too_many_arguments)]
-    pub async fn record_lifecycle_cost(
+    async fn record_lifecycle_cost(
         &self,
         organization_id: &str,
         sandbox_id: &str,
@@ -939,7 +704,8 @@ impl ControlPlaneStore {
         pricing_source: &str,
         timestamp: &str,
     ) -> Result<bool> {
-        let mut conn = self.accounting_connection(true).await?;
+        let mut owned = self.begin_accounting(true).await?;
+        let mut conn = owned.handle();
         let joined = self
             .record_lifecycle_cost_joined(
                 &mut conn,
@@ -959,11 +725,11 @@ impl ControlPlaneStore {
             .await;
         match joined {
             Ok(value) => {
-                self.commit_connection(&mut conn).await?;
+                owned.commit().await.map_err(db)?;
                 Ok(value)
             }
             Err(err) => {
-                self.rollback_connection(&mut conn).await;
+                let _ = owned.rollback().await;
                 Err(err)
             }
         }
@@ -971,7 +737,7 @@ impl ControlPlaneStore {
 
     async fn record_lifecycle_cost_joined(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut Connection<'_>,
         request: CostRequest<'_>,
     ) -> Result<bool> {
         let CostRequest {
@@ -1190,6 +956,348 @@ impl ControlPlaneStore {
         self.write_lifecycle_cost(conn, organization_id, sandbox_id, &entries, &write)
             .await?;
         Ok(true)
+    }
+}
+
+#[async_trait]
+impl Accounting for ControlPlaneStore {
+    /// Acquire a connection and open the accounting transaction on it.
+    async fn begin_accounting(&self, immediate: bool) -> Result<OwnedConnection> {
+        let mut owned = OwnedConnection::sqlite(self.pool.acquire().await.map_err(db)?);
+        if immediate {
+            owned.begin_immediate().await.map_err(db)?;
+        } else {
+            owned.begin().await.map_err(db)?;
+        }
+        Ok(owned)
+    }
+
+    // -- storage primitives -------------------------------------------------
+
+    async fn sandbox_row(
+        &self,
+        conn: &mut Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+    ) -> Result<Option<SandboxRow>> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let row = sqlx::query("SELECT * FROM sandboxes WHERE id = ? AND organization_id = ?")
+            .bind(sandbox_id)
+            .bind(organization_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(db)?;
+        Ok(row.map(|row| SandboxRow {
+            backend: row.get("backend"),
+            status: row.get("status"),
+            provider_resource_id: row.get("provider_resource_id"),
+            provider_uid: row.get("provider_uid"),
+            resource_hold: row.get::<Option<i64>, _>("resource_hold").unwrap_or(0) != 0,
+            provider_missing: row.get::<Option<i64>, _>("provider_missing").unwrap_or(0) != 0,
+            last_provider_observed_at: row.get("last_provider_observed_at"),
+            provisioning_at: row.get("provisioning_at"),
+            created_at: row.get("created_at"),
+            hourly_rate_usd: row.get("hourly_rate_usd"),
+            pricing_source: row.get("pricing_source"),
+            failed_at: row.get("failed_at"),
+            terminated_at: row.get("terminated_at"),
+            destroyed_at: row.get("destroyed_at"),
+        }))
+    }
+
+    /// `(status, observed_at)` of every stored provider observation.
+    async fn provider_observations(
+        &self,
+        conn: &mut Connection<'_>,
+        sandbox_id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let rows = sqlx::query(
+            "SELECT status, observed_at FROM provider_observations WHERE sandbox_id = ?",
+        )
+        .bind(sandbox_id)
+        .fetch_all(conn)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("status"),
+                    row.get::<String, _>("observed_at"),
+                )
+            })
+            .collect())
+    }
+
+    /// Whether a provider or lifecycle observation has this identity.
+    async fn observation_identity_used(
+        &self,
+        conn: &mut Connection<'_>,
+        sandbox_id: &str,
+        observation_id: &str,
+    ) -> Result<bool> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let provider = sqlx::query(
+            "SELECT 1 FROM provider_observations WHERE sandbox_id = ? AND observation_id = ?",
+        )
+        .bind(sandbox_id)
+        .bind(observation_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db)?;
+        if provider.is_some() {
+            return Ok(true);
+        }
+        let lifecycle = sqlx::query(
+            "SELECT 1 FROM lifecycle_observations WHERE sandbox_id = ? AND observation_id = ?",
+        )
+        .bind(sandbox_id)
+        .bind(observation_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
+        Ok(lifecycle.is_some())
+    }
+
+    /// Insert one observation; `false` when its identity is taken.
+    #[allow(clippy::type_complexity)]
+    async fn insert_provider_observation(
+        &self,
+        conn: &mut Connection<'_>,
+        values: (
+            &str,
+            &str,
+            &str,
+            Option<&str>,
+            &str,
+            &str,
+            Option<&str>,
+            &str,
+            bool,
+        ),
+    ) -> Result<bool> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let (
+            organization_id,
+            sandbox_id,
+            observation_id,
+            provider_resource_id,
+            status,
+            observed_at,
+            provider_cost_usd,
+            currency,
+            missing,
+        ) = values;
+        let id = new_id("obs");
+        let inserted = sqlx::query(
+            "INSERT INTO provider_observations(
+               id, organization_id, sandbox_id, observation_id,
+               provider_resource_id, status, observed_at,
+               provider_cost_usd, currency, missing
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(organization_id)
+        .bind(sandbox_id)
+        .bind(observation_id)
+        .bind(provider_resource_id)
+        .bind(status)
+        .bind(observed_at)
+        .bind(provider_cost_usd)
+        .bind(currency)
+        .bind(i64::from(missing))
+        .execute(conn)
+        .await;
+        match inserted {
+            Ok(_) => Ok(true),
+            Err(sqlx::Error::Database(err)) if err.is_unique_violation() => Ok(false),
+            Err(err) => Err(db(err)),
+        }
+    }
+
+    /// Move the watermark and lifecycle; return the rows changed.
+    #[allow(clippy::too_many_arguments)]
+    async fn update_observed_lifecycle(
+        &self,
+        conn: &mut Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+        observed_at: &str,
+        missing: bool,
+        normalized: Option<&str>,
+        observed_state: Option<&str>,
+        provider_uid: Option<&str>,
+    ) -> Result<i64> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let result = sqlx::query(
+            "UPDATE sandboxes SET last_provider_observed_at=?,
+               provider_missing=?, status=COALESCE(?, status),
+               observed_state=COALESCE(?, observed_state),
+               provider_uid=COALESCE(provider_uid, ?),
+               resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
+               provisioning_at=CASE WHEN ? = 'creating' THEN COALESCE(provisioning_at, ?) ELSE provisioning_at END,
+               running_at=CASE WHEN ? = 'running' THEN COALESCE(running_at, ?) ELSE running_at END,
+               stopping_at=CASE WHEN ? = 'stopping' THEN COALESCE(stopping_at, ?) ELSE stopping_at END,
+               failed_at=CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
+               terminated_at=CASE WHEN ? = 'destroyed' THEN ? ELSE terminated_at END,
+               version=version+1
+               WHERE id=? AND organization_id=?",
+        )
+        .bind(observed_at)
+        .bind(i64::from(missing))
+        .bind(normalized)
+        .bind(observed_state)
+        .bind(provider_uid)
+        .bind(normalized)
+        .bind(normalized)
+        .bind(observed_at)
+        .bind(normalized)
+        .bind(observed_at)
+        .bind(normalized)
+        .bind(observed_at)
+        .bind(normalized)
+        .bind(observed_at)
+        .bind(normalized)
+        .bind(observed_at)
+        .bind(sandbox_id)
+        .bind(organization_id)
+        .execute(conn)
+        .await
+        .map_err(db)?;
+        Ok(result.rows_affected() as i64)
+    }
+
+    async fn lifecycle_cost_row(
+        &self,
+        conn: &mut Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+    ) -> Result<Option<CostRow>> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let row = sqlx::query(
+            "SELECT billable_seconds, estimated_cost_usd,
+                   provider_reported_cost_usd, effective_cost_usd,
+                   customer_cost_usd, currency, pricing_source, cost_state,
+                   updated_at
+            FROM lifecycle_costs WHERE sandbox_id = ? AND organization_id = ?",
+        )
+        .bind(sandbox_id)
+        .bind(organization_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|row| CostRow {
+            billable_seconds: row.get("billable_seconds"),
+            estimated_cost_usd: row.get("estimated_cost_usd"),
+            provider_reported_cost_usd: row.get("provider_reported_cost_usd"),
+            effective_cost_usd: row.get("effective_cost_usd"),
+            customer_cost_usd: row.get("customer_cost_usd"),
+            currency: row.get("currency"),
+            pricing_source: row.get("pricing_source"),
+            cost_state: row.get("cost_state"),
+            updated_at: row.get("updated_at"),
+        }))
+    }
+
+    /// Reserve a cost observation identity; `false` when it is taken.
+    async fn claim_lifecycle_observation(
+        &self,
+        conn: &mut Connection<'_>,
+        sandbox_id: &str,
+        observation_id: &str,
+    ) -> Result<bool> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        let inserted = sqlx::query("INSERT INTO lifecycle_observations VALUES (?, ?)")
+            .bind(sandbox_id)
+            .bind(observation_id)
+            .execute(conn)
+            .await;
+        match inserted {
+            Ok(_) => Ok(true),
+            Err(sqlx::Error::Database(err)) if err.is_unique_violation() => Ok(false),
+            Err(err) => Err(db(err)),
+        }
+    }
+
+    /// Post ledger entries, upsert the cost row, stamp the sandbox.
+    async fn write_lifecycle_cost(
+        &self,
+        conn: &mut Connection<'_>,
+        organization_id: &str,
+        sandbox_id: &str,
+        entries: &[LedgerEntry],
+        cost: &CostWrite,
+    ) -> Result<()> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        for entry in entries {
+            let id = new_id("lcl");
+            sqlx::query(
+                "INSERT INTO lifecycle_ledger_entries(
+                    id, organization_id, sandbox_id, observation_id,
+                    provider_delta_usd, customer_delta_usd, cost_state,
+                    created_at, billable_seconds_delta
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(organization_id)
+            .bind(sandbox_id)
+            .bind(&entry.observation_id)
+            .bind(&entry.provider_delta_usd)
+            .bind(&entry.customer_delta_usd)
+            .bind(&entry.cost_state)
+            .bind(&entry.created_at)
+            .bind(&entry.billable_seconds_delta)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        }
+        sqlx::query(
+            "INSERT INTO lifecycle_costs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sandbox_id) DO UPDATE SET
+                billable_seconds=excluded.billable_seconds,
+                estimated_cost_usd=excluded.estimated_cost_usd,
+                provider_reported_cost_usd=excluded.provider_reported_cost_usd,
+                effective_cost_usd=excluded.effective_cost_usd,
+                customer_cost_usd=excluded.customer_cost_usd,
+                currency=excluded.currency, pricing_source=excluded.pricing_source,
+                cost_state=excluded.cost_state, updated_at=excluded.updated_at",
+        )
+        .bind(sandbox_id)
+        .bind(organization_id)
+        .bind(&cost.billable_seconds)
+        .bind(&cost.estimated_cost_usd)
+        .bind(&cost.provider_reported_cost_usd)
+        .bind(&cost.effective_cost_usd)
+        .bind(&cost.customer_cost_usd)
+        .bind(&cost.currency)
+        .bind(&cost.pricing_source)
+        .bind(&cost.cost_state)
+        .bind(&cost.updated_at)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "UPDATE sandboxes SET cost_state = ?, currency = ?,
+               pricing_source = ? WHERE id = ?",
+        )
+        .bind(&cost.cost_state)
+        .bind(&cost.currency)
+        .bind(&cost.pricing_source)
+        .bind(sandbox_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn invalidate_attachment(
+        &self,
+        conn: &mut Connection<'_>,
+        sandbox_id: &str,
+    ) -> Result<()> {
+        let conn = conn.reborrow().into_sqlite().map_err(backend_mismatch)?;
+        self.invalidate_attachment_conn(conn, sandbox_id).await
     }
 }
 
