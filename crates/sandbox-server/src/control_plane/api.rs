@@ -6,13 +6,16 @@
 //! disappears because every control-plane call is already asynchronous.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
+use futures::future::FusedFuture;
+use futures::FutureExt;
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
@@ -33,7 +36,11 @@ use crate::control_plane::service::{AlertSettings, ControlPlaneService};
 use crate::control_plane::store;
 
 /// Largest file one read or write request may carry.
-pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const DASHBOARD_HTML: &str = include_str!("../../static/dashboard.html");
+const DASHBOARD_CSS: &str = include_str!("../../static/dashboard.css");
+const DASHBOARD_JS: &str = include_str!("../../static/dashboard.js");
+
+const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 const AUDITED_READS: &[&str] = &["sandbox.list_files", "sandbox.read_file"];
 
@@ -51,14 +58,23 @@ const CSV_NUMERIC_COLUMNS: &[&str] = &[
     "customer_delta_usd",
 ];
 
+/// Asynchronous readiness probe, defaulting to `ControlPlaneStore::ping`.
+pub type ReadinessCheck =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// Shutdown hook run after the control plane closes, e.g. to close a pool.
+pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Deployment knobs of `create_app`.
-#[derive(Debug, Clone)]
 pub struct ApiOptions {
     pub admin_token: Option<String>,
     pub session_cookie_secure: bool,
     pub enable_local_dashboard_login: bool,
     pub session_ttl_seconds: i64,
     pub max_file_bytes: usize,
+    pub readiness_check: Option<ReadinessCheck>,
+    pub readiness_timeout_secs: f64,
+    pub on_shutdown: Option<ShutdownHook>,
 }
 
 impl Default for ApiOptions {
@@ -69,14 +85,41 @@ impl Default for ApiOptions {
             enable_local_dashboard_login: false,
             session_ttl_seconds: 8 * 60 * 60,
             max_file_bytes: MAX_FILE_BYTES,
+            readiness_check: None,
+            readiness_timeout_secs: 5.0,
+            on_shutdown: None,
         }
     }
 }
+
+impl std::fmt::Debug for ApiOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiOptions")
+            .field("admin_token", &self.admin_token.is_some())
+            .field("session_cookie_secure", &self.session_cookie_secure)
+            .field(
+                "enable_local_dashboard_login",
+                &self.enable_local_dashboard_login,
+            )
+            .field("session_ttl_seconds", &self.session_ttl_seconds)
+            .field("max_file_bytes", &self.max_file_bytes)
+            .field("readiness_check", &self.readiness_check.is_some())
+            .field("readiness_timeout_secs", &self.readiness_timeout_secs)
+            .field("on_shutdown", &self.on_shutdown.is_some())
+            .finish()
+    }
+}
+
+/// One in-flight readiness probe shared by every waiting caller.
+type SharedProbe = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<(), String>>,
+>;
 
 #[derive(Clone)]
 pub struct ApiState {
     pub service: Arc<ControlPlaneService>,
     pub options: Arc<ApiOptions>,
+    pub readiness_probe: Arc<Mutex<Option<SharedProbe>>>,
 }
 
 /// Auth resolved by the security middleware for the current request.
@@ -359,8 +402,15 @@ pub fn router(service: Arc<ControlPlaneService>, options: ApiOptions) -> Router 
     let state = ApiState {
         service,
         options: Arc::new(options),
+        readiness_probe: Arc::new(Mutex::new(None)),
     };
     let router: Router<ApiState> = Router::new()
+        .route("/", get(root_redirect))
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/dashboard", get(dashboard_page))
+        .route("/dashboard/local", get(local_dashboard_page))
+        .route("/dashboard/assets/{file}", get(dashboard_asset))
         .route("/v1/dashboard/session", post(create_dashboard_session))
         .route("/v1/dashboard/session", delete(delete_dashboard_session))
         .route("/v1/session", get(session))
@@ -444,6 +494,87 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+async fn root_redirect() -> Response {
+    // The reference redirect is a 307, preserving the method and path.
+    Redirect::temporary("/dashboard").into_response()
+}
+
+async fn dashboard_page() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        DASHBOARD_HTML,
+    )
+        .into_response()
+}
+
+async fn local_dashboard_page(State(state): State<ApiState>) -> Response {
+    if !state.options.enable_local_dashboard_login {
+        return detail_response(
+            StatusCode::NOT_FOUND,
+            "local dashboard login is disabled",
+        );
+    }
+    dashboard_page().await
+}
+
+async fn dashboard_asset(Path(file): Path<String>) -> Response {
+    let (content_type, body) = match file.as_str() {
+        "dashboard.css" => ("text/css; charset=utf-8", DASHBOARD_CSS),
+        "dashboard.js" => ("application/javascript; charset=utf-8", DASHBOARD_JS),
+        "dashboard.html" => ("text/html; charset=utf-8", DASHBOARD_HTML),
+        _ => {
+            return detail_response(StatusCode::NOT_FOUND, "asset not found");
+        }
+    };
+    ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+async fn healthz() -> Response {
+    ok(json!({"status": "ok"}))
+}
+
+/// Readiness probe shared by every caller.
+///
+/// A database that accepts a statement and never answers would otherwise park a
+/// task per probe, so one in-flight check is shared and each caller stops
+/// waiting at the deadline.
+async fn readyz(State(state): State<ApiState>) -> Response {
+    let probe = {
+        let mut slot = state.readiness_probe.lock().expect("readiness probe");
+        let reusable = slot
+            .as_ref()
+            .filter(|shared| !shared.is_terminated())
+            .cloned();
+        match reusable {
+            Some(shared) => shared,
+            None => {
+                let check: futures::future::BoxFuture<'static, Result<(), String>> =
+                    match &state.options.readiness_check {
+                        Some(check) => check(),
+                        None => {
+                            let store = state.service.store.clone();
+                            Box::pin(async move {
+                                store.ping().await.map_err(|error| error.message)
+                            })
+                        }
+                    };
+                let shared = check.shared();
+                *slot = Some(shared.clone());
+                shared
+            }
+        }
+    };
+    let timeout = Duration::from_secs_f64(state.options.readiness_timeout_secs.max(0.0));
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(Ok(())) => ok(json!({"status": "ready"})),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "unavailable"})),
+        )
+            .into_response(),
+    }
 }
 
 fn detail_response(status: StatusCode, detail: impl Into<String>) -> Response {
@@ -2835,6 +2966,125 @@ mod tests {
         async fn get(&self, uri: &str) -> (u16, Value, String) {
             self.call("GET", uri, None, &[], true).await
         }
+
+        /// Unauthenticated request that keeps the raw headers and body.
+        async fn raw(&self, method: &str, uri: &str) -> (u16, axum::http::HeaderMap, String) {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("response");
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (status, headers, String::from_utf8_lossy(&bytes).to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn health_and_readiness_report_status() {
+        let lifecycle = Lifecycle::open().await;
+        let (health_status, _, health_body) = lifecycle.raw("GET", "/healthz").await;
+        assert_eq!(health_status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&health_body).expect("health json"),
+            json!({"status": "ok"})
+        );
+
+        let (ready_status, _, ready_body) = lifecycle.raw("GET", "/readyz").await;
+        assert_eq!(ready_status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&ready_body).expect("ready json"),
+            json!({"status": "ready"})
+        );
+        lifecycle.plane.service.close().await;
+    }
+
+    #[tokio::test]
+    async fn readiness_deadline_reports_unavailable() {
+        let plane = TestPlane::open(options()).await;
+        let (_, secret) = plane.bootstrap("Acme").await;
+        drop(secret);
+        let app = router(
+            Arc::clone(&plane.service),
+            ApiOptions {
+                readiness_check: Some(Arc::new(|| {
+                    Box::pin(std::future::pending::<Result<(), String>>())
+                })),
+                readiness_timeout_secs: 0.01,
+                ..ApiOptions::default()
+            },
+        );
+        let request = Request::builder()
+            .method("GET")
+            .uri("/readyz")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status().as_u16(), 503);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("json"),
+            json!({"status": "unavailable"})
+        );
+        plane.service.close().await;
+    }
+
+    #[tokio::test]
+    async fn dashboard_routes_match_the_reference() {
+        let lifecycle = Lifecycle::open().await;
+        let (root_status, root_headers, _) = lifecycle.raw("GET", "/").await;
+        assert_eq!(root_status, 307);
+        assert_eq!(
+            root_headers
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("/dashboard")
+        );
+
+        let (page_status, page_headers, page) = lifecycle.raw("GET", "/dashboard").await;
+        assert_eq!(page_status, 200);
+        assert!(page.contains("dashboard"));
+        assert!(
+            page_headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("text/html")
+        );
+
+        // Local dashboard login is disabled by default.
+        let (local_status, _, _) = lifecycle.raw("GET", "/dashboard/local").await;
+        assert_eq!(local_status, 404);
+
+        let (asset_status, asset_headers, asset) =
+            lifecycle.raw("GET", "/dashboard/assets/dashboard.js").await;
+        assert_eq!(asset_status, 200);
+        assert!(!asset.is_empty());
+        assert!(
+            asset_headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("application/javascript")
+        );
+
+        let (missing_status, _, _) = lifecycle
+            .raw("GET", "/dashboard/assets/missing.js")
+            .await;
+        assert_eq!(missing_status, 404);
+        lifecycle.plane.service.close().await;
     }
 
     #[tokio::test]
