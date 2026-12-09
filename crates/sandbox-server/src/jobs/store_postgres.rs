@@ -355,6 +355,15 @@ impl JobRepository for PostgresHostedJobRepository {
         let key_digest = self.digest("submit-key", &Value::String(key.to_string()))?;
         let binding_json = canonical(&Value::Object(binding.to_dict().into_iter().collect()));
         let mut tx = self.pool.begin().await.map_err(db_error)?;
+        // The reference relies on the INSERT blocking behind the winner's
+        // uncommitted key. Make that explicit: without it PostgreSQL may
+        // report the resource-name unique constraint before it reaches the
+        // ON CONFLICT target, turning an idempotent replay into a 500.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&key_digest)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
         let organization: Option<(String,)> =
             sqlx::query_as("SELECT id FROM organizations WHERE id=$1")
                 .bind(organization_id)

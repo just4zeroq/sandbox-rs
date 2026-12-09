@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Map, Value, json};
 
+use super::provider_semantics::{self, Provider};
 use crate::exceptions::{SandboxError, constructors};
 use crate::protocols::{SandboxBackendClient, SandboxBackendSession};
 use crate::types::{
@@ -103,7 +104,7 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
         },
         "boxd" => CloudProvider {
             name: "boxd",
-            credential_env: &["BOXD_API_KEY"],
+            credential_env: &["BOXD_ORG"],
             default_base_url: "https://api.boxd.sh",
             base_url_env: "BOXD_API_URL",
             caps: caps(
@@ -219,6 +220,7 @@ pub fn provider_for(name: &str) -> Option<CloudProvider> {
 #[derive(Clone)]
 pub struct CloudClient {
     provider: CloudProvider,
+    semantics: Provider,
     http: reqwest::Client,
     base_url: String,
 }
@@ -226,6 +228,9 @@ pub struct CloudClient {
 impl CloudClient {
     pub fn new(name: &str) -> Result<Self, SandboxError> {
         let provider = provider_for(name).ok_or_else(|| {
+            constructors::backend_not_installed(format!("Unknown HTTP backend '{name}'"))
+        })?;
+        let semantics = Provider::parse(name).ok_or_else(|| {
             constructors::backend_not_installed(format!("Unknown HTTP backend '{name}'"))
         })?;
         for env in provider.credential_env {
@@ -245,6 +250,7 @@ impl CloudClient {
             .map_err(|e| constructors::connection(e.to_string()))?;
         Ok(Self {
             provider,
+            semantics,
             http,
             base_url,
         })
@@ -290,7 +296,7 @@ impl CloudClient {
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(classify_http_status(
-                self.provider.name,
+                self.semantics,
                 status.as_u16(),
                 &body,
                 "request",
@@ -305,20 +311,23 @@ impl CloudClient {
     }
 }
 
-fn classify_http_status(backend: &str, status: u16, body: &str, op: &str) -> SandboxError {
-    let message = format!("{backend} {op} failed with HTTP {status}: {body}");
-    let err = match status {
-        401 | 403 => {
-            constructors::config(message).code(crate::exceptions::ErrorCode::Authentication)
-        }
-        404 => constructors::not_found(message),
-        408 | 504 => constructors::timeout(message),
-        409 => constructors::config(message).code(crate::exceptions::ErrorCode::Conflict),
-        429 => constructors::config(message).code(crate::exceptions::ErrorCode::RateLimited),
-        500..=599 => constructors::connection(message),
-        _ => constructors::execution(message),
-    };
-    err.backend(backend).op(op)
+fn classify_http_status(semantics: Provider, status: u16, body: &str, op: &str) -> SandboxError {
+    let message = format!(
+        "{} {} failed with HTTP {}: {}",
+        semantics.as_str(),
+        op,
+        status,
+        body
+    );
+    if status == 409 {
+        // A conflict is a transport-level fact, not a provider error name;
+        // the reference's classifiers do not override it either.
+        return constructors::config(message)
+            .code(crate::exceptions::ErrorCode::Conflict)
+            .backend(semantics.as_str())
+            .op(op);
+    }
+    provider_semantics::classify(semantics, Some(status), None, body, op, &message)
 }
 
 #[async_trait]
@@ -335,6 +344,11 @@ impl SandboxBackendClient for CloudClient {
         &self,
         config: &SandboxConfig,
     ) -> Result<Box<dyn SandboxBackendSession>, SandboxError> {
+        if let Some(message) = self.semantics.unsupported_create() {
+            return Err(constructors::feature(message)
+                .backend(self.semantics.as_str())
+                .op("create"));
+        }
         let mut payload = Map::new();
         if let Some(image) = &config.image {
             payload.insert("image".into(), json!(image));
@@ -380,10 +394,9 @@ impl SandboxBackendClient for CloudClient {
             )
             .await
             .map_err(|e| e.backend(self.provider.name).op("create"))?;
-        let sandbox_id = value
-            .get("id")
-            .or_else(|| value.get("sandbox_id"))
-            .and_then(Value::as_str)
+        let sandbox_id = provider_semantics::resource_id_keys(self.semantics)
+            .iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
             .ok_or_else(|| {
                 constructors::creation(format!(
                     "{} create response did not include a sandbox id",
@@ -405,12 +418,22 @@ impl SandboxBackendClient for CloudClient {
         &self,
         data: &Map<String, Value>,
     ) -> Result<Box<dyn SandboxBackendSession>, SandboxError> {
+        if let Some(message) = self.semantics.unsupported_resume() {
+            return Err(constructors::feature(message)
+                .backend(self.semantics.as_str())
+                .op("resume"));
+        }
+        let sandbox_id = provider_semantics::state_id_key(self.semantics);
         let sandbox_id = data
-            .get("sandbox_id")
+            .get(sandbox_id)
+            .or_else(|| data.get("sandbox_id"))
             .or_else(|| data.get("id"))
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                constructors::creation(format!("{} resume missing sandbox_id", self.provider.name))
+                constructors::creation(format!(
+                    "{} resume missing {sandbox_id}",
+                    self.provider.name
+                ))
             })?
             .to_string();
         let config = data
@@ -477,7 +500,15 @@ impl SandboxBackendSession for CloudSession {
     }
 
     fn native(&self) -> Result<Value, SandboxError> {
-        Ok(json!({"sandbox_id": self.sandbox_id}))
+        if let Some(message) = self.client.semantics.unsupported_native() {
+            return Err(constructors::feature(message)
+                .backend(self.client.semantics.as_str())
+                .op("native"));
+        }
+        Ok(provider_semantics::native_handle(
+            self.client.semantics,
+            &self.sandbox_id,
+        ))
     }
 
     async fn execute_code(
@@ -602,6 +633,28 @@ impl SandboxBackendSession for CloudSession {
             )
             .await
             .map_err(|e| e.op("expose_port"))?;
+        let mut headers: BTreeMap<String, String> = value
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // E2B, Daytona and Novita hand out a traffic/preview token that the
+        // caller must send with the request; it is not part of the URL.
+        if let Some(header) = provider_semantics::port_header(self.client.semantics) {
+            if !headers.contains_key(header) {
+                if let Some(token) = value
+                    .get("traffic_access_token")
+                    .or_else(|| value.get("token"))
+                    .and_then(Value::as_str)
+                {
+                    headers.insert(header.into(), token.into());
+                }
+            }
+        }
         Ok(ExposedPort {
             port,
             url: value
@@ -609,19 +662,27 @@ impl SandboxBackendSession for CloudSession {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            headers: value
-                .get("headers")
-                .and_then(Value::as_object)
-                .map(|obj| {
-                    obj.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            headers,
         })
     }
 
     async fn snapshot(&self, kind: SnapshotKind) -> Result<SnapshotInfo, SandboxError> {
+        if let Some(message) = self.client.semantics.unsupported_snapshot() {
+            return Err(constructors::feature(message)
+                .backend(self.client.semantics.as_str())
+                .op("snapshot"));
+        }
+        let kinds = provider_semantics::snapshot_kinds(self.client.semantics);
+        if !kinds.is_empty() && !kinds.contains(&kind.as_str()) {
+            return Err(constructors::feature(format!(
+                "{} does not support snapshot kind '{}'; expected one of {}",
+                self.client.semantics.as_str(),
+                kind.as_str(),
+                kinds.join(", ")
+            ))
+            .backend(self.client.semantics.as_str())
+            .op("snapshot"));
+        }
         let value = self
             .client
             .request_json(
@@ -649,7 +710,24 @@ impl SandboxBackendSession for CloudSession {
 
     fn session_state(&self) -> Result<Map<String, Value>, SandboxError> {
         let mut data = Map::new();
-        data.insert("sandbox_id".into(), json!(self.sandbox_id));
+        data.insert(
+            provider_semantics::state_id_key(self.client.semantics).into(),
+            json!(self.sandbox_id),
+        );
+        // The reference carries a few fields in the handle because the remote
+        // sandbox does not keep them. Our resume also needs the config, so we
+        // keep it alongside those fields.
+        for key in provider_semantics::carried_state_keys(self.client.semantics) {
+            let value = match *key {
+                "workdir" => self.config.workdir.as_ref().map(|v| json!(v)),
+                "env_vars" => Some(json!(self.config.env_vars)),
+                "timeout" | "timeout_secs" => Some(json!(self.config.timeout_secs)),
+                _ => self.config.backend_options.get(*key).cloned(),
+            };
+            if let Some(value) = value {
+                data.insert((*key).into(), value);
+            }
+        }
         data.insert(
             "config".into(),
             serde_json::to_value(&self.config).unwrap_or(Value::Null),
@@ -689,4 +767,99 @@ impl crate::protocols::SandboxNetworkBackend for CloudSession {
 
 fn urlencoding(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exceptions::ErrorCode;
+
+    fn client(name: &str) -> CloudClient {
+        CloudClient {
+            provider: provider_for(name).expect(name),
+            semantics: Provider::parse(name).expect(name),
+            http: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:1".into(),
+        }
+    }
+
+    fn session(name: &str) -> CloudSession {
+        CloudSession {
+            client: client(name),
+            sandbox_id: "sbx_1".into(),
+            config: SandboxConfig::new(name),
+        }
+    }
+
+    #[tokio::test]
+    async fn gcp_batch_refuses_interactive_create_and_resume() {
+        let client = client("gcp_batch");
+        let created = client
+            .create(&SandboxConfig::new("gcp_batch"))
+            .await
+            .err()
+            .expect("detached provider");
+        assert_eq!(created.code, ErrorCode::FeatureNotSupported);
+        assert_eq!(created.op.as_deref(), Some("create"));
+        let resumed = client.resume(&Map::new()).await.err().expect("no resume");
+        assert_eq!(resumed.code, ErrorCode::FeatureNotSupported);
+        assert_eq!(resumed.op.as_deref(), Some("resume"));
+    }
+
+    #[tokio::test]
+    async fn providers_without_snapshot_sdk_fail_before_the_request() {
+        for name in ["e2b", "daytona", "runpod", "kubernetes", "novita"] {
+            let session = session(name);
+            let error = session
+                .snapshot(SnapshotKind::Filesystem)
+                .await
+                .err()
+                .expect(name);
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{name}");
+            assert_eq!(error.backend.as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn providers_without_a_native_object_fail_and_others_round_trip() {
+        for name in ["runpod", "maritime"] {
+            let error = session(name).native().err().expect(name);
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{name}");
+            assert_eq!(error.op.as_deref(), Some("native"));
+        }
+        let handle = session("modal").native().expect("modal handle");
+        assert_eq!(handle["backend"], "modal");
+        assert_eq!(handle["sandbox_id"], "sbx_1");
+    }
+
+    #[test]
+    fn session_state_uses_the_provider_resource_key() {
+        let modal = session("modal").session_state().expect("modal state");
+        assert_eq!(modal["sandbox_id"], "sbx_1");
+        let boxd = session("boxd").session_state().expect("boxd state");
+        assert_eq!(boxd["machine_id"], "sbx_1");
+        assert!(boxd.get("sandbox_id").is_none());
+        let kubernetes = session("kubernetes").session_state().expect("k8s state");
+        assert_eq!(kubernetes["pod_name"], "sbx_1");
+    }
+
+    #[test]
+    fn status_classification_uses_each_providers_taxonomy() {
+        // The reference checks the 429 rate branch before the quota branch.
+        let error = classify_http_status(Provider::Modal, 429, "quota exceeded", "create");
+        assert_eq!(error.code, ErrorCode::RateLimited);
+        let error = provider_semantics::classify(
+            Provider::Modal,
+            None,
+            Some("BillingError"),
+            "spending limit reached",
+            "create",
+            "boom",
+        );
+        assert_eq!(error.code, ErrorCode::QuotaExceeded);
+        let error = classify_http_status(Provider::E2B, 404, "gone", "destroy");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = classify_http_status(Provider::Daytona, 409, "duplicate", "create");
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
 }

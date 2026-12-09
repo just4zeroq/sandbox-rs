@@ -5,6 +5,7 @@ pub mod cloud;
 pub mod docker;
 pub mod local;
 pub mod local_family;
+pub mod provider_semantics;
 
 use std::sync::Arc;
 
