@@ -899,8 +899,12 @@ impl Sandbox {
     }
 
     /// Terminate and clean up the sandbox.
+    ///
+    /// A failed teardown leaves the sandbox attached and alive so the caller
+    /// can retry; only a successful destroy (or a confirmed 404 from the
+    /// provider) marks it as destroyed.
     pub async fn destroy(&self) -> Result<(), SandboxError> {
-        if self.destroyed.swap(true, Ordering::SeqCst) {
+        if self.is_alive() == false {
             return Ok(());
         }
         let mut attrs = BTreeMap::new();
@@ -910,10 +914,14 @@ impl Sandbox {
         );
         let session = &self.session;
         let backend = self.config.backend.clone();
-        telemetry::span(telemetry::OP_DESTROY, &backend, attrs, async {
+        let result = telemetry::span(telemetry::OP_DESTROY, &backend, attrs, async {
             session.destroy().await
         })
-        .await
+        .await;
+        if result.is_ok() {
+            self.destroyed.store(true, Ordering::SeqCst);
+        }
+        result
     }
 
     pub fn list_presets() -> Vec<String> {
