@@ -229,6 +229,28 @@ pub fn classify(
 ) -> SandboxError {
     let lower = body.to_lowercase();
     let named = |names: &[&str]| name.is_some_and(|value| names.contains(&value));
+    // Some SDKs discard the HTTP response and keep only a numeric prefix on
+    // the exception text (Novita's envd RPC does this for 403 as well).
+    let status = status.or_else(|| {
+        let trimmed = body.trim_start();
+        let digits = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .take(3)
+            .count();
+        if digits == 3 && trimmed.as_bytes().get(3) == Some(&b':') {
+            trimmed[..3]
+                .parse::<u16>()
+                .ok()
+                .filter(|code| (100..600).contains(code))
+        } else if matches!(provider, Provider::Novita)
+            && trimmed.starts_with("Code.permission_denied:")
+        {
+            Some(403)
+        } else {
+            None
+        }
+    });
 
     let auth = status == Some(401)
         || status == Some(403)
@@ -293,7 +315,11 @@ pub fn classify(
             _ => constructors::execution(default_msg),
         }
     };
-    error.backend(provider.as_str()).op(op)
+    let error = error.backend(provider.as_str()).op(op);
+    match status {
+        Some(status) => error.context("provider_status", status),
+        None => error,
+    }
 }
 
 /// A response header that identifies the caller to the exposed endpoint.
@@ -579,6 +605,37 @@ mod tests {
         assert!(Provider::GcpBatch.unsupported_create().is_some());
         assert!(Provider::E2B.unsupported_snapshot().is_some());
         assert!(Provider::Modal.unsupported_snapshot().is_none());
+    }
+
+    #[test]
+    fn numeric_prefix_and_envd_permission_denied_recover_the_status() {
+        let error = classify(
+            Provider::Novita,
+            None,
+            None,
+            "403: secret-placeholder",
+            "execute_code",
+            "boom",
+        );
+        assert_eq!(error.code, ErrorCode::Authentication);
+        assert_eq!(
+            error.context.get("provider_status"),
+            Some(&serde_json::json!(403))
+        );
+        assert!(!error.message.contains("secret-placeholder"));
+        let error = classify(
+            Provider::Novita,
+            None,
+            None,
+            "Code.permission_denied: user=secret",
+            "execute_code",
+            "boom",
+        );
+        assert_eq!(error.code, ErrorCode::Authentication);
+        assert_eq!(
+            error.context.get("provider_status"),
+            Some(&serde_json::json!(403))
+        );
     }
 
     #[test]
