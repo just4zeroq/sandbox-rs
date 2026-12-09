@@ -242,6 +242,7 @@ pub async fn serve(configuration: ServerConfiguration) -> anyhow::Result<()> {
         Some(Arc::new(lease) as Arc<dyn crate::common::coordination::LeaseCoordinator>);
     let jobs = build_jobs_router(&store, Arc::clone(&authority)).await?;
     let service = ControlPlaneService::new(Arc::new(store), authority, options)
+        .await
         .map_err(|error| anyhow::anyhow!(error.message))?;
     service.start_supervision().await;
 

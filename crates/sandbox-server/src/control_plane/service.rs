@@ -19,7 +19,6 @@ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures::future::BoxFuture;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
-use sqlx::sqlite::SqliteConnection;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -36,10 +35,11 @@ use crate::common::coordination::{Lease, LeaseCoordinator};
 use crate::control_plane::agent_usage::{add_agent_usage, agent_usage_record, empty_agent_summary};
 use crate::control_plane::attachments::{
     AttachmentAdapter, AttachmentCoordinator, AttachmentDescriptor, AttachmentError,
-    AttachmentErrorKind, AttachmentRecord, AttachmentRepository, BindingRegistry, ProviderBinding,
+    AttachmentErrorKind, AttachmentRecord, BindingRegistry, ProviderBinding,
 };
+use crate::control_plane::connections::Connection;
 use crate::control_plane::errors::normalize_provider_error;
-use crate::control_plane::interfaces::SandboxStore;
+use crate::control_plane::interfaces::{AttachmentStorage, SandboxStore};
 use crate::control_plane::labels::validate_labels;
 use crate::control_plane::models::{
     AlertConfiguration, OrganizationPolicy, RetentionPolicy, SandboxRecord,
@@ -368,7 +368,7 @@ pub struct ControlPlaneService {
     /// Tenant identity, sandbox records and every other durable row.
     pub store: Arc<dyn SandboxStore>,
     pub authority: Arc<dyn AuthorityStore>,
-    pub repository: AttachmentRepository,
+    pub repository: Arc<dyn AttachmentStorage>,
     router: BackendRouter,
     allow_unrecorded_snapshots: bool,
     sandbox_factory: RuntimeFactory,
@@ -417,7 +417,7 @@ pub struct ControlPlaneService {
 }
 
 impl ControlPlaneService {
-    pub fn new(
+    pub async fn new(
         store: Arc<dyn SandboxStore>,
         authority: Arc<dyn AuthorityStore>,
         options: ControlPlaneOptions,
@@ -483,6 +483,15 @@ impl ControlPlaneService {
                 .map_err(|error| invalid(error.to_string()))?,
         );
         let repository = store.attachment_repository();
+        // Durable binding authority has to exist before a create can publish an
+        // attachment inside its lifecycle transaction; without it `resolve`
+        // would reject every handle for want of a stored version.
+        if !options.attachment_bindings.is_empty() || !options.attachment_adapters.is_empty() {
+            binding_registry
+                .attach_repository(Arc::clone(&repository))
+                .await
+                .map_err(|error| invalid(error.to_string()))?;
+        }
         let mut attachment_backends: BTreeSet<String> = options
             .attachment_bindings
             .iter()
@@ -1100,22 +1109,20 @@ impl ControlPlaneService {
             });
         }
         // Final authority check outside the creation transaction.
-        let mut conn = self
+        let mut connection = self
             .repository
-            .pool()
-            .acquire()
-            .await
-            .map_err(|error| invalid(error.to_string()))?;
-        let mut tx = sqlx::Connection::begin(&mut *conn)
-            .await
-            .map_err(|error| invalid(error.to_string()))?;
-        let authority = self
-            .repository
-            .load_authority(&mut tx, &principal.organization_id, sandbox_id)
+            .transaction()
             .await
             .map_err(attachment_failure)?;
-        tx.commit().await.map_err(|error| invalid(error.to_string()))?;
-        drop(conn);
+        let authority = self
+            .repository
+            .load_authority(connection.handle(), &principal.organization_id, sandbox_id)
+            .await
+            .map_err(attachment_failure)?;
+        connection
+            .commit()
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
         if authority.status != "running" {
             return Err(ProvisionFailure::from(conflict_error(
                 "sandbox stopped during creation",
@@ -1432,18 +1439,18 @@ impl ControlPlaneService {
     /// Check the local handle against durable authority inside a transaction.
     async fn validate_local_attachment(
         &self,
-        tx: &mut SqliteConnection,
+        mut connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         local: &(AttachmentRecord, Arc<ProviderBinding>),
     ) -> Result<(), AttachmentError> {
         let authority = self
             .repository
-            .load_authority(tx, organization_id, sandbox_id)
+            .load_authority(connection.reborrow(), organization_id, sandbox_id)
             .await?;
         let current = self
             .repository
-            .load(tx, organization_id, sandbox_id)
+            .load(connection.reborrow(), organization_id, sandbox_id)
             .await?;
         let Some(descriptor) = current.descriptor.clone() else {
             return Err(AttachmentError::conflict("Sandbox is not attachable."));
@@ -1453,7 +1460,11 @@ impl ControlPlaneService {
         }
         let binding = self
             .binding_registry
-            .resolve(organization_id, &descriptor, Some(&mut *tx))
+            .resolve(
+                organization_id,
+                &descriptor,
+                Some(connection.reborrow()),
+            )
             .await?;
         if current != local.0
             || !Arc::ptr_eq(&binding, &local.1)
@@ -1507,25 +1518,23 @@ impl ControlPlaneService {
         let resolved = AtomicBool::new(false);
         let outcome = async {
             if let (Some(runtime), Some(local)) = (runtime.clone(), local.clone()) {
-                let mut conn = self
+                let mut connection = self
                     .repository
-                    .pool()
-                    .acquire()
+                    .transaction()
                     .await
-                    .map_err(|error| invalid(error.to_string()))?;
-                let mut tx = sqlx::Connection::begin(&mut *conn)
-                    .await
-                    .map_err(|error| invalid(error.to_string()))?;
+                    .map_err(attachment_failure)?;
                 let validation = self
                     .validate_local_attachment(
-                        &mut tx,
+                        connection.handle(),
                         &principal.organization_id,
                         sandbox_id,
                         &local,
                     )
                     .await;
-                tx.commit().await.map_err(|error| invalid(error.to_string()))?;
-                drop(conn);
+                connection
+                    .commit()
+                    .await
+                    .map_err(|error| invalid(error.to_string()))?;
                 validation.map_err(attachment_failure)?;
                 return Ok(runtime);
             }
@@ -2647,23 +2656,18 @@ impl ControlPlaneService {
                 let Some(local) = attachments.get(&sandbox_id).cloned() else {
                     continue;
                 };
-                let valid = match self.repository.pool().acquire().await {
-                    Ok(mut conn) => {
-                        match sqlx::Connection::begin(&mut *conn).await {
-                            Ok(mut tx) => {
-                                let outcome = self
-                                    .validate_local_attachment(
-                                        &mut tx,
-                                        &record.organization_id,
-                                        &sandbox_id,
-                                        &local,
-                                    )
-                                    .await;
-                                let _ = tx.commit().await;
-                                outcome.is_ok()
-                            }
-                            Err(_) => false,
-                        }
+                let valid = match self.repository.transaction().await {
+                    Ok(mut connection) => {
+                        let outcome = self
+                            .validate_local_attachment(
+                                connection.handle(),
+                                &record.organization_id,
+                                &sandbox_id,
+                                &local,
+                            )
+                            .await;
+                        let _ = connection.commit().await;
+                        outcome.is_ok()
                     }
                     Err(_) => false,
                 };
@@ -5826,7 +5830,7 @@ struct CreationPublisher {
 impl PublishHook for CreationPublisher {
     fn publish<'a>(
         self: Box<Self>,
-        connection: &'a mut sqlx::SqliteConnection,
+        connection: Connection<'a>,
     ) -> futures::future::BoxFuture<'a, crate::control_plane::store::Result<()>> {
         let this = *self;
         Box::pin(async move {

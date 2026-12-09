@@ -339,8 +339,9 @@ impl TestPlane {
             sandbox_factory: factory.factory(),
             ..options
         };
-        let service =
-            ControlPlaneService::new(Arc::new(store), authority, options).expect("service");
+        let service = ControlPlaneService::new(Arc::new(store), authority, options)
+            .await
+            .expect("service");
         // Keep the database alive for the duration of the test run; the
         // platform cannot always unlink an open SQLite file on Windows.
         std::mem::forget(directory);

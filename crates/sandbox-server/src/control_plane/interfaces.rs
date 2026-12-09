@@ -10,24 +10,25 @@
 //! Two reference constructs have no direct Rust equivalent and are represented
 //! by their effect rather than their syntax. `AttachmentStorage.transaction()`
 //! yields an opaque handle that callers pass back as `connection`; here the
-//! handle *is* `&mut SqliteConnection`, so every method takes it explicitly and
-//! joins the caller's transaction. `AttachmentStorage.initialize()` is folded
-//! into `ControlPlaneStore::migrate`, which creates the attachment tables in
-//! the same schema. `SandboxStore.attachment_repository` is a getter, because
-//! Rust cannot inherit a trait and then re-declare its methods with different
-//! return types the way the reference shadows `AuthorityStore`.
+//! handle *is* [`Connection`], so every method takes it explicitly and joins the
+//! caller's transaction. `AttachmentStorage.initialize()` is folded into
+//! `ControlPlaneStore::migrate`, which creates the attachment tables in the
+//! same schema. `SandboxStore.attachment_repository` is a getter, because Rust
+//! cannot inherit a trait and then re-declare its methods with different return
+//! types the way the reference shadows `AuthorityStore`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
-use sqlx::SqliteConnection;
 
 use crate::control_plane::attachments::{
-    AttachmentDescriptor, AttachmentError, AttachmentRecord, AttachmentRepository,
-    SandboxAuthority, StoredBinding,
+    AttachmentDescriptor, AttachmentError, AttachmentRecord, AttachmentRepository, SandboxAuthority,
+    StoredBinding,
 };
+use crate::control_plane::connections::{Connection, OwnedConnection};
 use crate::control_plane::models::{
     AlertConfiguration, OrganizationPolicy, RetentionPolicy, SandboxRecord,
 };
@@ -52,32 +53,36 @@ use crate::control_plane::store::{
 /// writer before it ends. A transaction that lost a race for that raises
 /// `AttachmentConflict`.
 ///
-/// `transaction()` is `&mut SqliteConnection` in Rust: callers pass the handle
-/// into each method to join their open transaction, and keep commit and rollback.
+/// `transaction()` yields a [`Connection`] in Rust rather than a database
+/// handle: callers pass it into each method to join their open transaction, and
+/// keep commit and rollback.
 // The full reference surface is declared even where the coordinator reaches the
 // repository through its composite helpers, so an alternate storage backend can
 // be dropped in without widening this trait later.
 #[allow(dead_code)]
 #[async_trait::async_trait]
 pub trait AttachmentStorage: Send + Sync {
+    /// Open the write transaction the caller keeps, or join the one it holds.
+    async fn transaction(&self) -> std::result::Result<OwnedConnection, AttachmentError>;
+
     /// Load the tenant-scoped sandbox row; raise if it is not visible.
     async fn load_authority(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> std::result::Result<SandboxAuthority, AttachmentError>;
 
     async fn load(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> std::result::Result<AttachmentRecord, AttachmentError>;
 
     async fn publish(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         descriptor: &AttachmentDescriptor,
@@ -87,7 +92,7 @@ pub trait AttachmentStorage: Send + Sync {
     /// Tombstone in the lifecycle transaction, optionally generation-CAS.
     async fn invalidate(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         expected_generation: Option<i64>,
@@ -96,21 +101,21 @@ pub trait AttachmentStorage: Send + Sync {
     /// Return `(version, backend, account_scope, digest, state)`.
     async fn load_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> std::result::Result<Option<StoredBinding>, AttachmentError>;
 
     /// Record a binding as active; never accept an older or altered one.
     async fn save_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
         metadata: &(i64, String, String, String),
     ) -> std::result::Result<(), AttachmentError>;
 
     async fn revoke_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> std::result::Result<(), AttachmentError>;
 }
@@ -383,7 +388,7 @@ pub trait SandboxRecordStore: Send + Sync {
 #[async_trait::async_trait]
 pub trait SandboxStore: SandboxRecordStore + AttachmentStorage + Send + Sync {
     /// The attachment repository exposed on this store.
-    fn attachment_repository(&self) -> AttachmentRepository;
+    fn attachment_repository(&self) -> Arc<dyn AttachmentStorage>;
 
     /// Verify database readiness with a lightweight read query.
     async fn ping(&self) -> Result<()>;
@@ -740,27 +745,31 @@ pub trait SandboxStore: SandboxRecordStore + AttachmentStorage + Send + Sync {
 
 #[async_trait::async_trait]
 impl AttachmentStorage for AttachmentRepository {
+    async fn transaction(&self) -> std::result::Result<OwnedConnection, AttachmentError> {
+        AttachmentRepository::transaction(self).await
+    }
+
     async fn load_authority(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> std::result::Result<SandboxAuthority, AttachmentError> {
-        AttachmentRepository::load_authority(self, tx, organization_id, sandbox_id).await
+        AttachmentRepository::load_authority(self, connection, organization_id, sandbox_id).await
     }
 
     async fn load(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> std::result::Result<AttachmentRecord, AttachmentError> {
-        AttachmentRepository::load(self, tx, organization_id, sandbox_id).await
+        AttachmentRepository::load(self, connection, organization_id, sandbox_id).await
     }
 
     async fn publish(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         descriptor: &AttachmentDescriptor,
@@ -768,7 +777,7 @@ impl AttachmentStorage for AttachmentRepository {
     ) -> std::result::Result<AttachmentRecord, AttachmentError> {
         AttachmentRepository::publish(
             self,
-            tx,
+            connection,
             organization_id,
             sandbox_id,
             descriptor,
@@ -779,68 +788,72 @@ impl AttachmentStorage for AttachmentRepository {
 
     async fn invalidate(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         expected_generation: Option<i64>,
     ) -> std::result::Result<bool, AttachmentError> {
-        AttachmentRepository::invalidate(self, tx, organization_id, sandbox_id, expected_generation)
+        AttachmentRepository::invalidate(self, connection, organization_id, sandbox_id, expected_generation)
             .await
     }
 
     async fn load_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> std::result::Result<Option<StoredBinding>, AttachmentError> {
-        AttachmentRepository::load_binding(self, tx, binding_id).await
+        AttachmentRepository::load_binding(self, connection, binding_id).await
     }
 
     async fn save_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
         metadata: &(i64, String, String, String),
     ) -> std::result::Result<(), AttachmentError> {
-        AttachmentRepository::save_binding(self, tx, binding_id, metadata).await
+        AttachmentRepository::save_binding(self, connection, binding_id, metadata).await
     }
 
     async fn revoke_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> std::result::Result<(), AttachmentError> {
-        AttachmentRepository::revoke_binding(self, tx, binding_id).await
+        AttachmentRepository::revoke_binding(self, connection, binding_id).await
     }
 }
 
 #[async_trait::async_trait]
 impl AttachmentStorage for ControlPlaneStore {
+    async fn transaction(&self) -> std::result::Result<OwnedConnection, AttachmentError> {
+        self.attachment_repository().transaction().await
+    }
+
     async fn load_authority(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> std::result::Result<SandboxAuthority, AttachmentError> {
         self.attachment_repository()
-            .load_authority(tx, organization_id, sandbox_id)
+            .load_authority(connection, organization_id, sandbox_id)
             .await
     }
 
     async fn load(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> std::result::Result<AttachmentRecord, AttachmentError> {
         self.attachment_repository()
-            .load(tx, organization_id, sandbox_id)
+            .load(connection, organization_id, sandbox_id)
             .await
     }
 
     async fn publish(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         descriptor: &AttachmentDescriptor,
@@ -848,7 +861,7 @@ impl AttachmentStorage for ControlPlaneStore {
     ) -> std::result::Result<AttachmentRecord, AttachmentError> {
         self.attachment_repository()
             .publish(
-                tx,
+                connection,
                 organization_id,
                 sandbox_id,
                 descriptor,
@@ -859,44 +872,44 @@ impl AttachmentStorage for ControlPlaneStore {
 
     async fn invalidate(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         expected_generation: Option<i64>,
     ) -> std::result::Result<bool, AttachmentError> {
         self.attachment_repository()
-            .invalidate(tx, organization_id, sandbox_id, expected_generation)
+            .invalidate(connection, organization_id, sandbox_id, expected_generation)
             .await
     }
 
     async fn load_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> std::result::Result<Option<StoredBinding>, AttachmentError> {
         self.attachment_repository()
-            .load_binding(tx, binding_id)
+            .load_binding(connection, binding_id)
             .await
     }
 
     async fn save_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
         metadata: &(i64, String, String, String),
     ) -> std::result::Result<(), AttachmentError> {
         self.attachment_repository()
-            .save_binding(tx, binding_id, metadata)
+            .save_binding(connection, binding_id, metadata)
             .await
     }
 
     async fn revoke_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> std::result::Result<(), AttachmentError> {
         self.attachment_repository()
-            .revoke_binding(tx, binding_id)
+            .revoke_binding(connection, binding_id)
             .await
     }
 }
@@ -1352,8 +1365,8 @@ impl SandboxRecordStore for ControlPlaneStore {
 
 #[async_trait::async_trait]
 impl SandboxStore for ControlPlaneStore {
-    fn attachment_repository(&self) -> AttachmentRepository {
-        AttachmentRepository::new(self.pool().clone())
+    fn attachment_repository(&self) -> Arc<dyn AttachmentStorage> {
+        Arc::new(AttachmentRepository::new(self.pool().clone()))
     }
 
     async fn ping(&self) -> Result<()> {
@@ -2147,12 +2160,12 @@ mod tests {
             .expect("complete");
 
         let repository = store.attachment_repository();
-        let storage: &dyn AttachmentStorage = &repository;
-        let mut connection = repository.pool().acquire().await.expect("connection");
-        let authority = storage
-            .load_authority(&mut connection, &organization_id, &record.id)
+        let mut connection = store.transaction().await.expect("transaction");
+        let authority = repository
+            .load_authority(connection.handle(), &organization_id, &record.id)
             .await
             .expect("authority");
+        connection.commit().await.expect("commit");
         assert_eq!(authority.organization_id, organization_id);
         assert_eq!(authority.sandbox_id, record.id);
         assert_eq!(authority.status, "running");
@@ -2163,10 +2176,12 @@ mod tests {
             .await
             .expect("organization");
         let other_id = other["id"].as_str().expect("id").to_string();
-        let error = storage
-            .load_authority(&mut connection, &other_id, &record.id)
+        let mut connection = store.transaction().await.expect("transaction");
+        let error = repository
+            .load_authority(connection.handle(), &other_id, &record.id)
             .await
             .expect_err("cross-tenant load");
+        connection.commit().await.expect("commit");
         assert_eq!(error.kind, AttachmentErrorKind::Attachment);
         assert!(!error.message.contains(&record.id));
     }

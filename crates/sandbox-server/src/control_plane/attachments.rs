@@ -12,9 +12,11 @@ use sandbox::exceptions::SandboxError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::sqlite::SqlitePool;
-use sqlx::{Connection, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 
 use crate::authority::models::Principal;
+use crate::control_plane::connections::{Connection, OwnedConnection};
+use crate::control_plane::interfaces::AttachmentStorage;
 use crate::control_plane::runtime::{Custody, SandboxRuntime};
 use crate::control_plane::store::canonical;
 
@@ -434,9 +436,9 @@ fn binding_metadata(binding: &ProviderBinding) -> (i64, String, String, String) 
 
 /// SQLite attachment storage with injected connections and CAS tombstones.
 ///
-/// The transaction handle is a `Transaction<Sqlite>`; nothing outside this
-/// class runs SQL on it. A caller-supplied transaction remains caller-owned:
-/// no begin, commit, rollback or close.
+/// The transaction handle is a [`Connection`]; nothing outside this class runs
+/// SQL on it. A caller-supplied handle remains caller-owned: no begin, commit,
+/// rollback or close.
 #[derive(Clone)]
 pub struct AttachmentRepository {
     pool: SqlitePool,
@@ -447,22 +449,42 @@ fn db(error: sqlx::Error) -> AttachmentError {
     AttachmentError::attachment("Attachment storage is unavailable.")
 }
 
+/// Take the SQLite handle out of a borrowed transaction, or refuse it.
+///
+/// The store that opened the transaction already knows which backend it belongs
+/// to, so a mismatch is a wiring mistake rather than a caller error; it is
+/// reported as an ordinary storage failure so nothing above has to know.
+fn sqlite(connection: Connection<'_>) -> Result<&mut SqliteConnection, AttachmentError> {
+    connection.into_sqlite().map_err(|error| {
+        tracing::error!("attachment repository received the wrong backend: {error}");
+        AttachmentError::attachment("Attachment storage is unavailable.")
+    })
+}
+
 impl AttachmentRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
 
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+    /// Open the write transaction the reference's `transaction()` context
+    /// manager would open, and hand back the handle it would yield.
+    pub async fn transaction(&self) -> Result<OwnedConnection, AttachmentError> {
+        let mut connection = OwnedConnection::sqlite(self.pool.acquire().await.map_err(db)?);
+        connection
+            .begin_immediate()
+            .await
+            .map_err(|_| AttachmentError::conflict("Attachment transaction must be retried."))?;
+        Ok(connection)
     }
 
     /// Load the authoritative sandbox row in the caller's transaction.
     pub async fn load_authority(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> Result<SandboxAuthority, AttachmentError> {
+        let tx = sqlite(connection)?;
         let row = sqlx::query(
             "SELECT organization_id, id, backend, status, version, provider_resource_id
              FROM sandboxes WHERE organization_id = ? AND id = ?",
@@ -490,9 +512,10 @@ impl AttachmentRepository {
     /// Return `(version, backend, account_scope, digest, state)`.
     pub async fn load_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> Result<Option<StoredBinding>, AttachmentError> {
+        let tx = sqlite(connection)?;
         let row = sqlx::query(
             "SELECT version, backend, account_scope, metadata_digest, state
              FROM cp_provider_bindings_v1 WHERE id = ?",
@@ -513,11 +536,12 @@ impl AttachmentRepository {
     /// Record a binding as active; never accept an older or altered one.
     pub async fn save_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
         metadata: &(i64, String, String, String),
     ) -> Result<(), AttachmentError> {
-        let existing = self.load_binding(tx, binding_id).await?;
+        let tx = sqlite(connection)?;
+        let existing = self.load_binding(Connection::Sqlite(&mut *tx), binding_id).await?;
         if let Some(row) = existing {
             let same_active = row.version == metadata.0
                 && row.backend == metadata.1
@@ -549,9 +573,10 @@ impl AttachmentRepository {
 
     pub async fn revoke_binding(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         binding_id: &str,
     ) -> Result<(), AttachmentError> {
+        let tx = sqlite(connection)?;
         sqlx::query("UPDATE cp_provider_bindings_v1 SET state='revoked' WHERE id = ?")
             .bind(binding_id)
             .execute(&mut *tx)
@@ -562,10 +587,11 @@ impl AttachmentRepository {
 
     pub async fn load(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> Result<AttachmentRecord, AttachmentError> {
+        let tx = sqlite(connection)?;
         let row = sqlx::query(
             "SELECT generation, version, descriptor_json
              FROM cp_runtime_attachments_v1
@@ -601,12 +627,13 @@ impl AttachmentRepository {
 
     pub async fn publish(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         descriptor: &AttachmentDescriptor,
         expected_generation: i64,
     ) -> Result<AttachmentRecord, AttachmentError> {
+        let tx = sqlite(connection)?;
         if expected_generation < 0 {
             return Err(AttachmentError::conflict(
                 "Invalid expected attachment generation.",
@@ -615,7 +642,9 @@ impl AttachmentRepository {
         let encoded = descriptor.to_json();
         // Round-trip validation rejects accidental non-descriptor documents.
         AttachmentDescriptor::from_json(&encoded)?;
-        let current = self.load(tx, organization_id, sandbox_id).await?;
+        let current = self
+            .load(Connection::Sqlite(&mut *tx), organization_id, sandbox_id)
+            .await?;
         if current.generation != expected_generation {
             return Err(AttachmentError::conflict("Attachment generation changed."));
         }
@@ -650,11 +679,12 @@ impl AttachmentRepository {
     /// Tombstone in the lifecycle transaction, optionally generation-CAS.
     pub async fn invalidate(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
         expected_generation: Option<i64>,
     ) -> Result<bool, AttachmentError> {
+        let tx = sqlite(connection)?;
         if expected_generation.is_some_and(|generation| generation < 0) {
             return Err(AttachmentError::conflict(
                 "Invalid expected attachment generation.",
@@ -740,7 +770,7 @@ pub struct BindingRegistry {
 struct RegistryState {
     bindings: BTreeMap<String, Arc<ProviderBinding>>,
     versions: BTreeMap<String, i64>,
-    repository: Option<AttachmentRepository>,
+    repository: Option<Arc<dyn AttachmentStorage>>,
 }
 
 impl Default for BindingRegistry {
@@ -766,7 +796,7 @@ impl BindingRegistry {
 
     pub async fn attach_repository(
         &self,
-        repository: AttachmentRepository,
+        repository: Arc<dyn AttachmentStorage>,
     ) -> Result<(), AttachmentError> {
         let mut state = self.state.lock().await;
         if state.repository.is_some() {
@@ -775,17 +805,17 @@ impl BindingRegistry {
             ));
         }
         let bindings: Vec<Arc<ProviderBinding>> = state.bindings.values().cloned().collect();
-        let mut conn = repository.pool().acquire().await.map_err(db)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|_| AttachmentError::conflict("Attachment transaction must be retried."))?;
+        let mut connection = repository.transaction().await?;
         for binding in bindings {
             repository
-                .save_binding(&mut *tx, &binding.id, &binding_metadata(&binding))
+                .save_binding(
+                    connection.handle(),
+                    &binding.id,
+                    &binding_metadata(&binding),
+                )
                 .await?;
         }
-        tx.commit().await.map_err(db)?;
+        connection.commit().await.map_err(db)?;
         state.repository = Some(repository);
         Ok(())
     }
@@ -798,14 +828,15 @@ impl BindingRegistry {
             ));
         }
         if let Some(repository) = state.repository.clone() {
-            let mut conn = repository.pool().acquire().await.map_err(db)?;
-            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(|_| {
-                AttachmentError::conflict("Attachment transaction must be retried.")
-            })?;
+            let mut connection = repository.transaction().await?;
             repository
-                .save_binding(&mut *tx, &binding.id, &binding_metadata(&binding))
+                .save_binding(
+                    connection.handle(),
+                    &binding.id,
+                    &binding_metadata(&binding),
+                )
                 .await?;
-            tx.commit().await.map_err(db)?;
+            connection.commit().await.map_err(db)?;
         }
         state.versions.insert(binding.id.clone(), binding.version);
         state.bindings.insert(binding.id.clone(), Arc::new(binding));
@@ -815,12 +846,11 @@ impl BindingRegistry {
     pub async fn revoke(&self, binding_id: &str) -> Result<(), AttachmentError> {
         let mut state = self.state.lock().await;
         if let Some(repository) = state.repository.clone() {
-            let mut conn = repository.pool().acquire().await.map_err(db)?;
-            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(|_| {
-                AttachmentError::conflict("Attachment transaction must be retried.")
-            })?;
-            repository.revoke_binding(&mut *tx, binding_id).await?;
-            tx.commit().await.map_err(db)?;
+            let mut connection = repository.transaction().await?;
+            repository
+                .revoke_binding(connection.handle(), binding_id)
+                .await?;
+            connection.commit().await.map_err(db)?;
         }
         state.bindings.remove(binding_id);
         Ok(())
@@ -831,9 +861,9 @@ impl BindingRegistry {
         &self,
         organization_id: &str,
         descriptor: &AttachmentDescriptor,
-        tx: Option<&mut SqliteConnection>,
+        connection: Option<Connection<'_>>,
     ) -> Result<Arc<ProviderBinding>, AttachmentError> {
-        let mut state = self.state.lock().await;
+        let state = self.state.lock().await;
         let Some(binding) = state.bindings.get(&descriptor.binding_id).cloned() else {
             return Err(unavailable_binding());
         };
@@ -843,9 +873,9 @@ impl BindingRegistry {
         {
             return Err(unavailable_binding());
         }
-        if let Some(tx) = tx {
+        if let Some(connection) = connection {
             let repository = state.repository.clone().ok_or_else(unavailable_binding)?;
-            let stored = repository.load_binding(&mut *tx, &binding.id).await?;
+            let stored = repository.load_binding(connection, &binding.id).await?;
             let metadata = binding_metadata(&binding);
             let matches = stored.is_some_and(|stored| {
                 stored.version == metadata.0
@@ -983,7 +1013,7 @@ struct CachedRuntime {
 /// outside a transaction; installation then rechecks lifecycle, authority
 /// version, attachment generation/version and current server binding.
 pub struct AttachmentCoordinator {
-    repository: AttachmentRepository,
+    repository: Arc<dyn AttachmentStorage>,
     bindings: Arc<BindingRegistry>,
     adapter: Arc<dyn AttachmentAdapter>,
     cache: tokio::sync::Mutex<BTreeMap<(String, String), CachedRuntime>>,
@@ -1000,7 +1030,7 @@ pub type InstallFn<'a> = dyn Fn(&Arc<dyn SandboxRuntime>, &AttachmentRecord, &Ar
 
 impl AttachmentCoordinator {
     pub fn new(
-        repository: AttachmentRepository,
+        repository: Arc<dyn AttachmentStorage>,
         bindings: Arc<BindingRegistry>,
         adapter: Option<Arc<dyn AttachmentAdapter>>,
     ) -> Self {
@@ -1023,13 +1053,13 @@ impl AttachmentCoordinator {
 
     async fn authority(
         &self,
-        tx: &mut SqliteConnection,
+        connection: Connection<'_>,
         organization_id: &str,
         sandbox_id: &str,
     ) -> Result<SandboxAuthority, AttachmentError> {
         let authority = self
             .repository
-            .load_authority(tx, organization_id, sandbox_id)
+            .load_authority(connection, organization_id, sandbox_id)
             .await?;
         if authority.organization_id != organization_id
             || authority.sandbox_id != sandbox_id
@@ -1072,18 +1102,10 @@ impl AttachmentCoordinator {
         scope: &str,
     ) -> Result<AttachmentRecord, AttachmentError> {
         Self::require(principal, scope)?;
-        let binding = self
-            .bindings
-            .binding_for(&principal.organization_id, binding_id)
-            .await?;
-        let mut conn = self.repository.pool().acquire().await.map_err(db)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|_| AttachmentError::conflict("Attachment transaction must be retried."))?;
+        let mut connection = self.repository.transaction().await?;
         let record = self
             .publish_created_in(
-                &mut tx,
+                connection.handle(),
                 principal,
                 sandbox_id,
                 runtime,
@@ -1094,7 +1116,7 @@ impl AttachmentCoordinator {
                 scope,
             )
             .await?;
-        tx.commit().await.map_err(db)?;
+        connection.commit().await.map_err(db)?;
         Ok(record)
     }
 
@@ -1102,7 +1124,7 @@ impl AttachmentCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_created_in(
         &self,
-        connection: &mut SqliteConnection,
+        mut connection: Connection<'_>,
         principal: &Principal,
         sandbox_id: &str,
         runtime: &Arc<dyn SandboxRuntime>,
@@ -1118,14 +1140,22 @@ impl AttachmentCoordinator {
             .binding_for(&principal.organization_id, binding_id)
             .await?;
         let authority = self
-            .authority(connection, &principal.organization_id, sandbox_id)
+            .authority(
+                connection.reborrow(),
+                &principal.organization_id,
+                sandbox_id,
+            )
             .await?;
         self.adapter.verify_created(runtime, &binding)?;
         let descriptor = self
             .adapter
             .describe(runtime, &binding, remote_workdir, incarnation)?;
         self.bindings
-            .resolve(&principal.organization_id, &descriptor, Some(&mut *connection))
+            .resolve(
+                &principal.organization_id,
+                &descriptor,
+                Some(connection.reborrow()),
+            )
             .await?;
         Self::match_authority(&authority, &descriptor)?;
         self.repository
@@ -1200,16 +1230,13 @@ impl AttachmentCoordinator {
         let (organization_id, sandbox_id) = key;
         // Phase 1: durable authority + cached runtime.
         let (authority, record, binding) = {
-            let mut conn = self.repository.pool().acquire().await.map_err(db)?;
-            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(|_| {
-                AttachmentError::conflict("Attachment transaction must be retried.")
-            })?;
+            let mut connection = self.repository.transaction().await?;
             let authority = self
-                .authority(&mut *tx, organization_id, sandbox_id)
+                .authority(connection.handle(), organization_id, sandbox_id)
                 .await?;
             let record = self
                 .repository
-                .load(&mut *tx, organization_id, sandbox_id)
+                .load(connection.handle(), organization_id, sandbox_id)
                 .await?;
             let Some(descriptor) = record.descriptor.clone() else {
                 return Err(AttachmentError::attachment(
@@ -1219,9 +1246,9 @@ impl AttachmentCoordinator {
             Self::match_authority(&authority, &descriptor)?;
             let binding = self
                 .bindings
-                .resolve(organization_id, &descriptor, Some(&mut tx))
+                .resolve(organization_id, &descriptor, Some(connection.handle()))
                 .await?;
-            tx.commit().await.map_err(db)?;
+            connection.commit().await.map_err(db)?;
             (authority, record, binding)
         };
 
@@ -1257,21 +1284,17 @@ impl AttachmentCoordinator {
         }
 
         // Phase 2: recheck authority, then install under the cache lock.
-        let mut conn = self.repository.pool().acquire().await.map_err(db)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|_| AttachmentError::conflict("Attachment transaction must be retried."))?;
+        let mut connection = self.repository.transaction().await?;
         let current_authority = self
-            .authority(&mut *tx, organization_id, sandbox_id)
+            .authority(connection.handle(), organization_id, sandbox_id)
             .await?;
         let current_record = self
             .repository
-            .load(&mut *tx, organization_id, sandbox_id)
+            .load(connection.handle(), organization_id, sandbox_id)
             .await?;
         let current_binding = self
             .bindings
-            .resolve(organization_id, &descriptor, Some(&mut tx))
+            .resolve(organization_id, &descriptor, Some(connection.handle()))
             .await?;
         if current_authority != authority
             || current_record != record
@@ -1295,7 +1318,7 @@ impl AttachmentCoordinator {
                 install(&cached.runtime, &record, &binding);
             }
             drop(cache);
-            tx.commit().await.map_err(db)?;
+            connection.commit().await.map_err(db)?;
             return Ok(cached.runtime);
         }
         let custody = Arc::new(Custody::new());
@@ -1323,7 +1346,7 @@ impl AttachmentCoordinator {
             state.displaced = Some(displaced);
         }
         drop(cache);
-        tx.commit().await.map_err(db)?;
+        connection.commit().await.map_err(db)?;
         Ok(runtime)
     }
 
@@ -1509,5 +1532,46 @@ mod tests {
         assert!(registry.resolve("org_1", &e2b(1), None).await.is_err());
         let resolved = registry.resolve("org_1", &e2b(2), None).await.unwrap();
         assert_eq!(resolved.version, 2);
+    }
+
+    #[tokio::test]
+    async fn attaching_a_repository_writes_durable_binding_authority() {
+        use crate::control_plane::interfaces::SandboxStore;
+
+        fn binding(version: i64) -> ProviderBinding {
+            ProviderBinding::new(
+                "bind_1",
+                version,
+                "e2b",
+                "acct_1",
+                ["org_1".to_string()],
+                BTreeMap::from([("api_key".to_string(), "k".to_string())]),
+                BTreeMap::new(),
+            )
+            .unwrap()
+        }
+
+        let store = crate::control_plane::test_support::open_store("test-pepper").await;
+        let repository: Arc<dyn AttachmentStorage> = store.attachment_repository();
+        let registry = BindingRegistry::new(vec![]).unwrap();
+        registry.configure(binding(1)).await.expect("configure");
+        registry
+            .attach_repository(Arc::clone(&repository))
+            .await
+            .expect("attach");
+
+        let mut connection = repository.transaction().await.expect("transaction");
+        let stored = repository
+            .load_binding(connection.handle(), "bind_1")
+            .await
+            .expect("load binding");
+        connection.commit().await.expect("commit");
+
+        // Without the attach step the durable version would be missing and every
+        // publication would be refused for want of stored authority.
+        let stored = stored.expect("the in-memory binding reached the store");
+        assert_eq!(stored.version, 1);
+        assert_eq!(stored.backend, "e2b");
+        assert_eq!(stored.state, "active");
     }
 }

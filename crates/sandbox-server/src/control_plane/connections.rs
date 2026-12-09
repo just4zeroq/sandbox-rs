@@ -21,7 +21,8 @@
 //! of the handle independent of the transaction, which is what lets the body be
 //! an ordinary `async` block behind a trait object.
 
-#![allow(dead_code)] // the interfaces take a `Connection` in the next step
+#![allow(dead_code)] // the PostgreSQL half stays unreachable until that store lands
+
 
 use std::fmt;
 
@@ -126,30 +127,60 @@ impl<'a> Connection<'a> {
 }
 
 /// A connection taken from a store's pool with a transaction open on it.
-#[derive(Debug)]
-pub enum OwnedConnection {
+///
+/// `sqlx::Transaction` rolls back on drop, but `PoolConnection` does not: it
+/// only returns the connection to the pool. A body that returns early with `?`
+/// would then hand a connection with an open transaction to the next caller, so
+/// this type does what `Transaction` does and queues a rollback on drop while
+/// the transaction is still open.
+pub struct OwnedConnection {
+    connection: Option<PoolConnectionKind>,
+    open: bool,
+}
+
+enum PoolConnectionKind {
     Sqlite(PoolConnection<Sqlite>),
     Postgres(PoolConnection<Postgres>),
 }
 
 impl OwnedConnection {
+    pub fn sqlite(connection: PoolConnection<Sqlite>) -> Self {
+        Self {
+            connection: Some(PoolConnectionKind::Sqlite(connection)),
+            open: false,
+        }
+    }
+
+    pub fn postgres(connection: PoolConnection<Postgres>) -> Self {
+        Self {
+            connection: Some(PoolConnectionKind::Postgres(connection)),
+            open: false,
+        }
+    }
+
     pub fn backend(&self) -> Backend {
-        match self {
-            OwnedConnection::Sqlite(_) => Backend::Sqlite,
-            OwnedConnection::Postgres(_) => Backend::Postgres,
+        match self
+            .connection
+            .as_ref()
+            .expect("the connection is held until the handle is dropped")
+        {
+            PoolConnectionKind::Sqlite(_) => Backend::Sqlite,
+            PoolConnectionKind::Postgres(_) => Backend::Postgres,
         }
     }
 
     /// Lend the handle to a body that expects either backend.
     pub fn handle(&mut self) -> Connection<'_> {
-        match self {
-            OwnedConnection::Sqlite(connection) => Connection::Sqlite(&mut **connection),
-            OwnedConnection::Postgres(connection) => Connection::Postgres(&mut **connection),
+        match self.pooled() {
+            PoolConnectionKind::Sqlite(connection) => Connection::Sqlite(&mut **connection),
+            PoolConnectionKind::Postgres(connection) => Connection::Postgres(&mut **connection),
         }
     }
 
     pub async fn begin(&mut self) -> Result<(), sqlx::Error> {
-        self.run("BEGIN").await
+        self.run("BEGIN").await?;
+        self.open = true;
+        Ok(())
     }
 
     /// Open a write transaction, reserving the write lock up front on SQLite.
@@ -158,32 +189,70 @@ impl OwnedConnection {
     /// take their row locks as they reach the rows, so the plain `BEGIN` is the
     /// closest statement rather than a weakened one.
     pub async fn begin_immediate(&mut self) -> Result<(), sqlx::Error> {
-        let statement = match self {
-            OwnedConnection::Sqlite(_) => "BEGIN IMMEDIATE",
-            OwnedConnection::Postgres(_) => "BEGIN",
+        let statement = match self.backend() {
+            Backend::Sqlite => "BEGIN IMMEDIATE",
+            Backend::Postgres => "BEGIN",
         };
-        self.run(statement).await
+        self.run(statement).await?;
+        self.open = true;
+        Ok(())
     }
 
     pub async fn commit(&mut self) -> Result<(), sqlx::Error> {
-        self.run("COMMIT").await
+        self.run("COMMIT").await?;
+        self.open = false;
+        Ok(())
     }
 
     pub async fn rollback(&mut self) -> Result<(), sqlx::Error> {
-        self.run("ROLLBACK").await
+        self.run("ROLLBACK").await?;
+        self.open = false;
+        Ok(())
+    }
+
+    fn pooled(&mut self) -> &mut PoolConnectionKind {
+        self.connection
+            .as_mut()
+            .expect("the connection is held until the handle is dropped")
     }
 
     async fn run(&mut self, statement: &str) -> Result<(), sqlx::Error> {
-        match self {
-            OwnedConnection::Sqlite(connection) => sqlx::query(statement)
+        match self.pooled() {
+            PoolConnectionKind::Sqlite(connection) => sqlx::query(statement)
                 .execute(&mut **connection)
                 .await
                 .map(|_| ()),
-            OwnedConnection::Postgres(connection) => sqlx::query(statement)
+            PoolConnectionKind::Postgres(connection) => sqlx::query(statement)
                 .execute(&mut **connection)
                 .await
                 .map(|_| ()),
         }
+    }
+}
+
+impl Drop for OwnedConnection {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        // A rollback needs an await; take the connection into a task, as
+        // `sqlx::Transaction` does, so the pool never sees an open transaction.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            match connection {
+                PoolConnectionKind::Sqlite(mut connection) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                }
+                PoolConnectionKind::Postgres(mut connection) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                }
+            }
+        });
     }
 }
 
@@ -226,7 +295,7 @@ mod tests {
     async fn a_borrowed_handle_keeps_its_backend() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let pool = sqlite_pool(&directory).await;
-        let mut owned = OwnedConnection::Sqlite(pool.acquire().await.expect("connection"));
+        let mut owned = OwnedConnection::sqlite(pool.acquire().await.expect("connection"));
         assert_eq!(owned.backend(), Backend::Sqlite);
 
         let mut handle = owned.handle();
@@ -241,7 +310,7 @@ mod tests {
     async fn a_mismatched_handle_names_both_backends() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let pool = sqlite_pool(&directory).await;
-        let mut owned = OwnedConnection::Sqlite(pool.acquire().await.expect("connection"));
+        let mut owned = OwnedConnection::sqlite(pool.acquire().await.expect("connection"));
 
         let mut handle = owned.handle();
         let error = handle
@@ -268,7 +337,7 @@ mod tests {
         let pool = sqlite_pool(&directory).await;
         probe_table(&pool).await;
 
-        let mut owned = OwnedConnection::Sqlite(pool.acquire().await.expect("connection"));
+        let mut owned = OwnedConnection::sqlite(pool.acquire().await.expect("connection"));
         owned.begin().await.expect("begin");
         insert(&mut owned, 1, "kept").await;
         owned.commit().await.expect("commit");
@@ -294,7 +363,7 @@ mod tests {
         let pool = sqlite_pool(&directory).await;
         probe_table(&pool).await;
 
-        let mut owned = OwnedConnection::Sqlite(pool.acquire().await.expect("connection"));
+        let mut owned = OwnedConnection::sqlite(pool.acquire().await.expect("connection"));
         owned.begin_immediate().await.expect("begin immediate");
         insert(&mut owned, 7, "written").await;
         owned.commit().await.expect("commit");
@@ -306,5 +375,36 @@ mod tests {
             .expect("count")
             .get("total");
         assert_eq!(stored, 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_open_transaction_rolls_it_back() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pool = sqlite_pool(&directory).await;
+        probe_table(&pool).await;
+
+        {
+            let mut owned = OwnedConnection::sqlite(pool.acquire().await.expect("connection"));
+            owned.begin_immediate().await.expect("begin immediate");
+            insert(&mut owned, 3, "forgotten").await;
+            // Left open on purpose: a `?` in the body would drop it like this.
+        }
+
+        // The rollback is queued on a task, so the connection reaches the pool a
+        // moment later. Poll rather than assume it has already happened; while
+        // the transaction is still open this connection reads its own row.
+        let mut total = -1;
+        for _ in 0..100 {
+            total = sqlx::query("SELECT COUNT(*) AS total FROM probe")
+                .fetch_one(&pool)
+                .await
+                .expect("count")
+                .get("total");
+            if total == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(total, 0, "the abandoned transaction was never rolled back");
     }
 }

@@ -14,10 +14,14 @@ use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnection, SqlitePool, SqliteRow};
-use sqlx::{Column, Connection, Row, Sqlite, Transaction};
-use uuid::Uuid;
+use sqlx::{Column, Row, Sqlite, Transaction};
+// The trait is only needed so `begin_with` resolves; importing it anonymously
+// leaves the name `Connection` for the backend-neutral handle.
+use sqlx::Connection as _;
 
 use crate::authority::errors::{ControlPlaneError, PolicyDeniedError};
+use crate::control_plane::connections::Connection;
+use uuid::Uuid;
 use crate::authority::models::{Principal, Scope};
 use crate::control_plane::executions::{
     replay_cached_execution, replay_claimed_execution, summarize_agent_runs,
@@ -38,7 +42,7 @@ pub trait PublishHook: Send {
     #[allow(clippy::type_complexity)]
     fn publish<'a>(
         self: Box<Self>,
-        connection: &'a mut SqliteConnection,
+        connection: Connection<'a>,
     ) -> futures::future::BoxFuture<'a, Result<()>>;
 }
 
@@ -2478,7 +2482,7 @@ impl ControlPlaneStore {
         // Runtime publication joins this transaction: a failure rolls the
         // running lifecycle back instead of leaving an unrecorded sandbox.
         if let Some(publish) = publish {
-            publish.publish(&mut *tx).await?;
+            publish.publish(Connection::Sqlite(&mut *tx)).await?;
         }
         tx.commit().await.map_err(db)?;
         Ok(())
