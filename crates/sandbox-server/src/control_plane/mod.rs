@@ -7,6 +7,7 @@ pub mod cli;
 pub mod attachments;
 pub mod errors;
 pub mod executions;
+pub mod interfaces;
 pub mod labels;
 pub mod models;
 pub mod provenance;

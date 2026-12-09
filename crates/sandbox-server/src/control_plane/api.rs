@@ -25,9 +25,7 @@ use sandbox::types::{NetworkMode, NetworkPolicy, SnapshotKind};
 
 use crate::authority::errors::ControlPlaneError;
 use crate::authority::models::{Principal, Scope};
-use crate::common::http::{
-    add_security_headers, audit_outcome, bearer, control_plane_error_response,
-};
+use crate::common::http::{add_security_headers, audit_outcome, bearer};
 use crate::control_plane::labels::{MAX_LABELS, validate_labels};
 use crate::control_plane::models::SandboxRecord;
 use crate::control_plane::runtime::AgentOptions;

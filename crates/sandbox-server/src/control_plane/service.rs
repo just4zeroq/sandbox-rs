@@ -39,6 +39,7 @@ use crate::control_plane::attachments::{
     AttachmentErrorKind, AttachmentRecord, AttachmentRepository, BindingRegistry, ProviderBinding,
 };
 use crate::control_plane::errors::normalize_provider_error;
+use crate::control_plane::interfaces::SandboxStore;
 use crate::control_plane::labels::validate_labels;
 use crate::control_plane::models::{
     AlertConfiguration, OrganizationPolicy, RetentionPolicy, SandboxRecord,
@@ -62,10 +63,7 @@ use crate::control_plane::resource_metrics::{
 use crate::control_plane::router::{BackendRouter, PlacementDecision, PlacementRequest};
 use crate::control_plane::runtime::{AgentOptions, RuntimeFactory, SandboxRuntime, sdk_runtime_factory};
 use crate::control_plane::security::redact_payload;
-use crate::control_plane::store::{
-    AlertUpdate, ControlPlaneStore, PolicyUpdate, PublishHook, RetentionUpdate,
-    invalid as store_invalid,
-};
+use crate::control_plane::store::{AlertUpdate, PolicyUpdate, PublishHook, RetentionUpdate};
 use crate::control_plane::webhooks::{
     WEBHOOK_EVENT_TYPES, WebhookResolver, build_webhook_headers, build_webhook_payload,
     send_webhook_request, validate_webhook_url,
@@ -367,7 +365,8 @@ struct ActivityGuard {
 }
 
 pub struct ControlPlaneService {
-    pub store: ControlPlaneStore,
+    /// Tenant identity, sandbox records and every other durable row.
+    pub store: Arc<dyn SandboxStore>,
     pub authority: Arc<dyn AuthorityStore>,
     pub repository: AttachmentRepository,
     router: BackendRouter,
@@ -419,7 +418,7 @@ pub struct ControlPlaneService {
 
 impl ControlPlaneService {
     pub fn new(
-        store: ControlPlaneStore,
+        store: Arc<dyn SandboxStore>,
         authority: Arc<dyn AuthorityStore>,
         options: ControlPlaneOptions,
     ) -> Result<Arc<Self>, ControlPlaneError> {
@@ -483,7 +482,7 @@ impl ControlPlaneService {
             BindingRegistry::new(options.attachment_bindings.clone())
                 .map_err(|error| invalid(error.to_string()))?,
         );
-        let repository = AttachmentRepository::new(store.pool().clone());
+        let repository = store.attachment_repository();
         let mut attachment_backends: BTreeSet<String> = options
             .attachment_bindings
             .iter()

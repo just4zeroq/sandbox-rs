@@ -291,6 +291,28 @@ pub struct TestPlane {
     pub path: PathBuf,
 }
 
+/// Open a migrated control-plane store on a throwaway database.
+///
+/// The directory is leaked on purpose: the platform cannot always unlink an
+/// open SQLite file on Windows, and the tests are short-lived.
+pub async fn open_store(pepper: &str) -> ControlPlaneStore {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("control-plane.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("sqlite pool");
+    let store = ControlPlaneStore::with_pepper(pool, pepper);
+    store.migrate().await.expect("control plane migration");
+    std::mem::forget(directory);
+    store
+}
+
 impl TestPlane {
     pub async fn open(options: ControlPlaneOptions) -> Self {
         Self::open_with_pepper(options, "test-pepper").await
@@ -317,7 +339,8 @@ impl TestPlane {
             sandbox_factory: factory.factory(),
             ..options
         };
-        let service = ControlPlaneService::new(store, authority, options).expect("service");
+        let service =
+            ControlPlaneService::new(Arc::new(store), authority, options).expect("service");
         // Keep the database alive for the duration of the test run; the
         // platform cannot always unlink an open SQLite file on Windows.
         std::mem::forget(directory);
