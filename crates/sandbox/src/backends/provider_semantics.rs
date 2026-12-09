@@ -110,6 +110,20 @@ impl Provider {
         }
     }
 
+    /// Whether the provider's destroy response explicitly confirms teardown.
+    /// Novita's SDK kill returns a boolean; a missing or false value means the
+    /// sandbox stays attached and the caller must retry.
+    pub fn destroy_confirmed(self, response: &Value) -> bool {
+        match self {
+            Provider::Novita => response
+                .get("destroyed")
+                .or_else(|| response.get("killed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            _ => true,
+        }
+    }
+
     /// A native handle is impossible for providers driven only over REST.
     pub fn unsupported_native(self) -> Option<&'static str> {
         match self {
@@ -639,6 +653,14 @@ mod tests {
         assert!(Provider::GcpBatch.unsupported_create().is_some());
         assert!(Provider::E2B.unsupported_snapshot().is_some());
         assert!(Provider::Modal.unsupported_snapshot().is_none());
+    }
+
+    #[test]
+    fn novita_destroy_requires_explicit_confirmation() {
+        assert!(!Provider::Novita.destroy_confirmed(&serde_json::json!({})));
+        assert!(!Provider::Novita.destroy_confirmed(&serde_json::json!({"killed": false})));
+        assert!(Provider::Novita.destroy_confirmed(&serde_json::json!({"killed": true})));
+        assert!(Provider::Modal.destroy_confirmed(&serde_json::json!({})));
     }
 
     #[test]

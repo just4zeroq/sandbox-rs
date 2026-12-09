@@ -731,10 +731,18 @@ impl SandboxBackendSession for CloudSession {
     }
 
     async fn destroy(&self) -> Result<(), SandboxError> {
-        self.client
+        let response = self
+            .client
             .request_json(reqwest::Method::DELETE, &self.base(), None)
             .await
             .map_err(|e| e.op("destroy"))?;
+        if !self.client.semantics.destroy_confirmed(&response) {
+            return Err(constructors::execution(
+                "Destroy was not confirmed by the provider; the sandbox is still attached",
+            )
+            .backend(self.client.semantics.as_str())
+            .op("destroy"));
+        }
         Ok(())
     }
 }
