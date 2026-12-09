@@ -5,6 +5,7 @@ pub mod agent_usage;
 pub mod api;
 pub mod cli;
 pub mod attachments;
+pub mod connections;
 pub mod costs;
 pub mod errors;
 pub mod executions;
