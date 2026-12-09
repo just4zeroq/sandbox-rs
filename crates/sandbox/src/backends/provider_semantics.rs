@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 use crate::exceptions::{ErrorCode, SandboxError, constructors};
+use crate::types::SandboxConfig;
 
 /// The HTTP-backed providers, keyed by the registry names of the reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +347,96 @@ pub fn state_id_key(provider: Provider) -> &'static str {
     }
 }
 
+/// Reject configurations the reference's provider rejects before it sends a
+/// request. Each message is taken verbatim from the reference.
+pub fn validate_create(provider: Provider, config: &SandboxConfig) -> Result<(), SandboxError> {
+    let fail = |message: String, feature: bool| {
+        let error = if feature {
+            constructors::feature(message)
+        } else {
+            constructors::config(message)
+        };
+        error.backend(provider.as_str()).op("create")
+    };
+
+    match provider {
+        Provider::Boxd if config.gpu.is_some() => {
+            return Err(fail("boxd machines have no GPUs".into(), true));
+        }
+        Provider::Maritime if config.gpu.is_some() => {
+            return Err(fail("Maritime sandboxes have no GPUs".into(), true));
+        }
+        Provider::Maritime if config.dockerfile.is_some() => {
+            return Err(fail(
+                "Maritime cannot build a Dockerfile; pass a Maritime template as template=, or a saved snapshot as snapshot_id=".into(),
+                true,
+            ));
+        }
+        Provider::Maritime if config.image.is_some() => {
+            return Err(fail(
+                "Maritime does not boot OCI images; pass a Maritime template (base, code-interpreter, desktop-linux) as template=, or a saved snapshot as snapshot_id=".into(),
+                true,
+            ));
+        }
+        Provider::Tensorlake if config.gpu.is_some() => {
+            let clash = ["gpu", "gpus", "gpu_model"]
+                .into_iter()
+                .filter(|key| config.backend_options.contains_key(*key))
+                .collect::<Vec<_>>();
+            if !clash.is_empty() {
+                return Err(fail(
+                    format!(
+                        "gpu= cannot be combined with backend_options {}",
+                        clash.join(", ")
+                    ),
+                    false,
+                ));
+            }
+        }
+        Provider::Modal => {
+            let mut tags = config.labels.clone();
+            if let Some(option_tags) = config
+                .backend_options
+                .get("tags")
+                .and_then(Value::as_object)
+            {
+                for (key, value) in option_tags {
+                    if let Some(value) = value.as_str() {
+                        tags.insert(key.clone(), value.into());
+                    }
+                }
+            }
+            if tags.len() > 10 {
+                return Err(fail(
+                    format!(
+                        "Modal supports at most 10 tags per sandbox (got {}).",
+                        tags.len()
+                    ),
+                    false,
+                ));
+            }
+        }
+        Provider::Novita => {
+            if let Some(domain) = config.backend_options.get("domain") {
+                let valid = domain.as_str().is_some_and(|value| {
+                    !value.is_empty()
+                        && value.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                                && part.ends_with(|c: char| c.is_ascii_alphanumeric())
+                                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                        })
+                });
+                if !valid {
+                    return Err(fail("Novita domain must be a hostname".into(), false));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The session state keys that only exist for some providers. The reference
 /// carries these across resume because the remote sandbox does not hold them.
 pub fn carried_state_keys(provider: Provider) -> &'static [&'static str] {
@@ -450,6 +541,53 @@ mod tests {
         assert!(Provider::GcpBatch.unsupported_create().is_some());
         assert!(Provider::E2B.unsupported_snapshot().is_some());
         assert!(Provider::Modal.unsupported_snapshot().is_none());
+    }
+
+    #[test]
+    fn create_validation_follows_each_provider() {
+        let mut config = SandboxConfig::new("maritime");
+        config.gpu = Some("a100".into());
+        let error = validate_create(Provider::Maritime, &config)
+            .err()
+            .expect("gpu");
+        assert_eq!(error.code, ErrorCode::FeatureNotSupported);
+        assert_eq!(error.message, "Maritime sandboxes have no GPUs");
+
+        let mut config = SandboxConfig::new("tensorlake");
+        config.gpu = Some("a100".into());
+        config
+            .backend_options
+            .insert("gpu_model".into(), Value::String("a100".into()));
+        let error = validate_create(Provider::Tensorlake, &config)
+            .err()
+            .expect("gpu clash");
+        assert_eq!(error.code, ErrorCode::Configuration);
+        assert_eq!(
+            error.message,
+            "gpu= cannot be combined with backend_options gpu_model"
+        );
+
+        let mut config = SandboxConfig::new("modal");
+        for index in 0..11 {
+            config.labels.insert(format!("tag-{index}"), String::new());
+        }
+        let error = validate_create(Provider::Modal, &config)
+            .err()
+            .expect("tags");
+        assert_eq!(
+            error.message,
+            "Modal supports at most 10 tags per sandbox (got 11)."
+        );
+
+        let mut config = SandboxConfig::new("novita");
+        config.backend_options.insert(
+            "domain".into(),
+            Value::String("https://api.novita.ai".into()),
+        );
+        let error = validate_create(Provider::Novita, &config)
+            .err()
+            .expect("domain is not a hostname");
+        assert_eq!(error.message, "Novita domain must be a hostname");
     }
 
     #[test]

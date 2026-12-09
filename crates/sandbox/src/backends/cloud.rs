@@ -349,6 +349,7 @@ impl SandboxBackendClient for CloudClient {
                 .backend(self.semantics.as_str())
                 .op("create"));
         }
+        provider_semantics::validate_create(self.semantics, config)?;
         let mut payload = Map::new();
         if let Some(image) = &config.image {
             payload.insert("image".into(), json!(image));
