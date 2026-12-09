@@ -30,7 +30,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub type Result<T> = std::result::Result<T, ControlPlaneError>;
 
-fn db(err: sqlx::Error) -> ControlPlaneError {
+pub(crate) fn db(err: sqlx::Error) -> ControlPlaneError {
     ControlPlaneError::new(500, "database", err.to_string())
 }
 
@@ -64,7 +64,7 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }
 
-fn parse_time(value: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_time(value: &str) -> Option<DateTime<Utc>> {
     let normalized = if value.ends_with('Z') {
         format!("{}+00:00", &value[..value.len() - 1])
     } else {
@@ -609,11 +609,15 @@ impl ControlPlaneStore {
         }
     }
 
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub fn pepper(&self) -> &[u8] {
         &self.pepper
     }
 
-    async fn immediate(&self) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
+    pub(crate) async fn immediate(&self) -> Result<sqlx::pool::PoolConnection<Sqlite>> {
         self.pool.acquire().await.map_err(db)
     }
 
@@ -676,9 +680,18 @@ impl ControlPlaneStore {
         tx: &mut Transaction<'_, Sqlite>,
         sandbox_id: &str,
     ) -> Result<()> {
+        self.invalidate_attachment_conn(&mut *tx, sandbox_id).await
+    }
+
+    /// Tombstone the runtime attachment on a raw connection handle.
+    pub(crate) async fn invalidate_attachment_conn(
+        &self,
+        tx: &mut sqlx::sqlite::SqliteConnection,
+        sandbox_id: &str,
+    ) -> Result<()> {
         let row = sqlx::query("SELECT organization_id FROM sandboxes WHERE id = ?")
             .bind(sandbox_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db)?;
         let Some(row) = row else {
@@ -691,7 +704,7 @@ impl ControlPlaneStore {
         )
         .bind(&organization_id)
         .bind(sandbox_id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
         let (generation, version) = match current {
@@ -711,7 +724,7 @@ impl ControlPlaneStore {
         .bind(sandbox_id)
         .bind(generation + 1)
         .bind(version + 1)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
         Ok(())
@@ -1861,7 +1874,7 @@ fn spend_windows(timestamp: &str) -> Option<(DateTime<Utc>, DateTime<Utc>, DateT
     Some((when, hour_start, day_start))
 }
 
-fn sandbox_from_row(row: &SqliteRow) -> SandboxRecord {
+pub(crate) fn sandbox_from_row(row: &SqliteRow) -> SandboxRecord {
     SandboxRecord {
         id: row.get("id"),
         organization_id: row.get("organization_id"),

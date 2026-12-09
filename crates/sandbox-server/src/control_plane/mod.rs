@@ -11,6 +11,7 @@ pub mod labels;
 pub mod models;
 pub mod policy;
 pub mod provenance;
+pub mod provider_ops;
 pub mod reaper;
 pub mod reconciliation;
 pub mod resource_metrics;

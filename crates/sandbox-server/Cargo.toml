@@ -26,6 +26,7 @@ http-body-util.workspace = true
 indexmap.workspace = true
 rand.workspace = true
 regex.workspace = true
+rust_decimal.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
