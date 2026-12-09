@@ -1146,6 +1146,18 @@ fn sqlite_row_to_map(row: &SqliteRow) -> Map<String, Value> {
     map
 }
 
+/// One usage or lifecycle-ledger row as the shared cost rules expect it.
+fn cost_row(row: &SqliteRow) -> crate::control_plane::costs::CostRow {
+    crate::control_plane::costs::CostRow {
+        sandbox_id: row.get("sandbox_id"),
+        backend: row.get("backend"),
+        created_at: row.get("created_at"),
+        quantity: row.get::<String, _>("quantity"),
+        provider_cost_usd: row.get::<String, _>("provider_cost_usd"),
+        customer_cost_usd: row.get::<String, _>("customer_cost_usd"),
+    }
+}
+
 // -- Policies, alert configuration, retention ---------------------------------
 
 /// Keyword-only arguments of `set_policy`.
@@ -1188,36 +1200,43 @@ pub struct RetentionUpdate {
 }
 
 fn normalized_policy_values(values: Option<&Vec<String>>) -> Option<Vec<String>> {
-    let mut values: Vec<String> = values?
-        .iter()
-        .map(|value| value.trim().to_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
-    values.sort();
-    values.dedup();
-    if values.is_empty() {
-        None
-    } else {
-        Some(values)
-    }
+    crate::control_plane::policy::normalized_policy_values(values.map(Vec::as_slice))
 }
 
 fn policy_from_row(row: &SqliteRow) -> OrganizationPolicy {
-    OrganizationPolicy {
+    crate::control_plane::policy::policy_from_row(crate::control_plane::policy::PolicyRow {
         organization_id: row.get("organization_id"),
         max_concurrent_sandboxes: row.get("max_concurrent_sandboxes"),
         hourly_spend_limit_usd: row.get("hourly_spend_limit_usd"),
         daily_spend_limit_usd: row.get("daily_spend_limit_usd"),
-        allowed_backends: row
-            .get::<Option<String>, _>("allowed_backends_json")
-            .and_then(|value| serde_json::from_str(&value).ok()),
-        allowed_gpu_types: row
-            .get::<Option<String>, _>("allowed_gpu_types_json")
-            .and_then(|value| serde_json::from_str(&value).ok()),
+        allowed_backends_json: row.get("allowed_backends_json"),
+        allowed_gpu_types_json: row.get("allowed_gpu_types_json"),
         max_sandbox_lifetime_secs: row.get("max_sandbox_lifetime_secs"),
         version: row.get("version"),
         updated_at: row.get("updated_at"),
         updated_by_api_key_id: row.get("updated_by_api_key_id"),
+    })
+}
+
+/// The policy decision's two queries, read on the caller's SQLite transaction.
+struct SqlitePolicyQueries<'a, 'c> {
+    store: &'a ControlPlaneStore,
+    tx: &'a mut Transaction<'c, Sqlite>,
+    organization_id: &'a str,
+}
+
+#[async_trait::async_trait]
+impl crate::control_plane::policy::PolicyQueries for SqlitePolicyQueries<'_, '_> {
+    async fn count_active(&mut self) -> Result<i64> {
+        self.store
+            .count_active(&mut *self.tx, self.organization_id)
+            .await
+    }
+
+    async fn spend_between(&mut self, start: &str, end: &str) -> Result<String> {
+        self.store
+            .spend_between(&mut *self.tx, self.organization_id, start, end)
+            .await
     }
 }
 
@@ -1884,16 +1903,6 @@ fn decimal_micros(value: &str) -> i128 {
     if negative { -total } else { total }
 }
 
-fn spend_windows(timestamp: &str) -> Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> {
-    let when = parse_time(timestamp)?;
-    let hour_start = when
-        .with_minute(0)
-        .and_then(|value| value.with_second(0))
-        .and_then(|value| value.with_nanosecond(0))?;
-    let day_start = hour_start.with_hour(0)?;
-    Some((when, hour_start, day_start))
-}
-
 pub(crate) fn sandbox_from_row(row: &SqliteRow) -> SandboxRecord {
     SandboxRecord {
         id: row.get("id"),
@@ -2220,108 +2229,20 @@ impl ControlPlaneStore {
             return Ok(None);
         };
         let policy = policy_from_row(&row);
-        let deny = |message: &str, name: &str, current: Value, limit: Value| {
-            Some(PolicyDeniedError {
-                message: message.to_string(),
-                policy: name.to_string(),
-                current,
-                limit,
-            })
+        let mut queries = SqlitePolicyQueries {
+            store: self,
+            tx,
+            organization_id,
         };
-        if let Some(allowed) = &policy.allowed_backends {
-            if !allowed.iter().any(|value| value == backend) {
-                return Ok(deny(
-                    &format!("Backend {backend} is not allowed by organization policy."),
-                    "allowed_backends",
-                    json!(backend),
-                    json!(allowed.join(",")),
-                ));
-            }
-        }
-        if let Some(gpu) = gpu {
-            if let Some(allowed) = &policy.allowed_gpu_types {
-                let gpu_text = gpu
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| gpu.to_string());
-                if !allowed.iter().any(|value| value == &gpu_text) {
-                    return Ok(deny(
-                        &format!("GPU type {gpu_text} is not allowed by organization policy."),
-                        "allowed_gpu_types",
-                        json!(gpu_text),
-                        json!(allowed.join(",")),
-                    ));
-                }
-            }
-        }
-        if let Some(max_lifetime) = policy.max_sandbox_lifetime_secs {
-            let Some(requested) = requested_timeout_secs else {
-                return Ok(deny(
-                    "A sandbox lifetime is required by organization policy.",
-                    "max_sandbox_lifetime_secs",
-                    Value::Null,
-                    json!(max_lifetime),
-                ));
-            };
-            if requested > max_lifetime {
-                return Ok(deny(
-                    "Requested sandbox lifetime exceeds organization policy.",
-                    "max_sandbox_lifetime_secs",
-                    json!(requested),
-                    json!(max_lifetime),
-                ));
-            }
-        }
-        if let Some(max_concurrent) = policy.max_concurrent_sandboxes {
-            let active = self.count_active(tx, organization_id).await?;
-            if active >= max_concurrent {
-                return Ok(deny(
-                    "Concurrent sandbox limit has been reached.",
-                    "max_concurrent_sandboxes",
-                    json!(active),
-                    json!(max_concurrent),
-                ));
-            }
-        }
-        let Some((when, hour_start, day_start)) = spend_windows(timestamp) else {
-            return Ok(None);
-        };
-        let windows = [
-            (
-                "hourly_spend_limit_usd",
-                policy.hourly_spend_limit_usd.clone(),
-                hour_start,
-            ),
-            (
-                "daily_spend_limit_usd",
-                policy.daily_spend_limit_usd.clone(),
-                day_start,
-            ),
-        ];
-        for (name, limit, start) in windows {
-            let Some(limit) = limit else {
-                continue;
-            };
-            let current = self
-                .spend_between(
-                    tx,
-                    organization_id,
-                    &start.to_rfc3339_opts(SecondsFormat::Micros, false),
-                    &when.to_rfc3339_opts(SecondsFormat::Micros, false),
-                )
-                .await?;
-            if decimal_micros(&current) >= decimal_micros(&limit) {
-                let label = name.replace('_', " ");
-                let label = format!("{}{}", label[..1].to_uppercase(), &label[1..]);
-                return Ok(deny(
-                    &format!("{label} has been reached."),
-                    name,
-                    json!(current),
-                    json!(limit),
-                ));
-            }
-        }
-        Ok(None)
+        crate::control_plane::policy::policy_violation(
+            &policy,
+            backend,
+            gpu,
+            requested_timeout_secs,
+            timestamp,
+            &mut queries,
+        )
+        .await
     }
 
     pub async fn find_idempotent_sandbox(
@@ -3724,25 +3645,25 @@ impl ControlPlaneStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        Ok(json!({
-            "sandbox": sandbox,
-            "attempts": attempts.iter().map(|row| {
-                let mut map = sqlite_row_to_map(row);
-                if let Some(Value::String(text)) = map.get("error_json") {
-                    map.insert("error".into(), serde_json::from_str(text).unwrap_or(Value::Null));
-                }
-                Value::Object(map)
-            }).collect::<Vec<_>>(),
-            "executions": executions.iter().map(|row| {
-                let mut map = sqlite_row_to_map(row);
-                if let Some(Value::String(text)) = map.get("response_json") {
-                    map.insert("response".into(), serde_json::from_str(text).unwrap_or(Value::Null));
-                }
-                Value::Object(map)
-            }).collect::<Vec<_>>(),
-            "cost": cost.as_ref().map(sqlite_row_to_map).map(Value::Object),
-            "observations": observations.iter().map(sqlite_row_to_map).collect::<Vec<_>>(),
-        }))
+        Ok(crate::control_plane::costs::sandbox_detail_from_rows(
+            &sandbox,
+            &attempts
+                .iter()
+                .map(|row| Value::Object(sqlite_row_to_map(row)))
+                .collect::<Vec<_>>(),
+            &executions
+                .iter()
+                .map(|row| Value::Object(sqlite_row_to_map(row)))
+                .collect::<Vec<_>>(),
+            cost.as_ref()
+                .map(sqlite_row_to_map)
+                .map(Value::Object)
+                .as_ref(),
+            &observations
+                .iter()
+                .map(|row| Value::Object(sqlite_row_to_map(row)))
+                .collect::<Vec<_>>(),
+        ))
     }
 
     // -- Executions ---------------------------------------------------------
@@ -4118,8 +4039,8 @@ impl ControlPlaneStore {
         start: Option<&str>,
         end: Option<&str>,
     ) -> Result<Vec<Value>> {
-        if !matches!(group_by, "sandbox" | "backend" | "day") {
-            return Err(invalid("group_by must be sandbox, backend, or day"));
+        if let Some(message) = crate::control_plane::costs::validate_cost_grouping(group_by) {
+            return Err(invalid(message));
         }
         let start_at = start
             .map(|value| {
@@ -4172,69 +4093,27 @@ impl ControlPlaneStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        let mut totals: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
-        let mut accumulate = |sandbox_id: String,
-                              backend: String,
-                              created_at: String,
-                              quantity: String,
-                              provider: String,
-                              customer: String| {
-            let key = match group_by {
-                "sandbox" => sandbox_id,
-                "backend" => backend.clone(),
-                _ => created_at.chars().take(10).collect(),
-            };
-            let entry = totals
-                .entry(key)
-                .or_insert_with(|| (String::new(), String::new(), String::new(), backend.clone()));
-            entry.0 = sum_amounts([entry.0.as_str(), quantity.as_str()].into_iter());
-            entry.1 = sum_amounts([entry.1.as_str(), provider.as_str()].into_iter());
-            entry.2 = sum_amounts([entry.2.as_str(), customer.as_str()].into_iter());
-        };
-        for row in &usage_rows {
-            accumulate(
-                row.get("sandbox_id"),
-                row.get("backend"),
-                row.get("created_at"),
-                row.get::<String, _>("quantity"),
-                row.get::<String, _>("provider_cost_usd"),
-                row.get::<String, _>("customer_cost_usd"),
-            );
-        }
-        for row in &lifecycle_rows {
-            let created_at: String = row.get("created_at");
-            let created = parse_time(&created_at);
-            if let (Some(start_at), Some(created)) = (start_at, created) {
-                if created < start_at {
-                    continue;
-                }
-            }
-            if let (Some(end_at), Some(created)) = (end_at, created) {
-                if created >= end_at {
-                    continue;
-                }
-            }
-            accumulate(
-                row.get("sandbox_id"),
-                row.get("backend"),
-                created_at,
-                row.get("billable_seconds_delta"),
-                row.get("provider_delta_usd"),
-                row.get("customer_delta_usd"),
-            );
-        }
-        Ok(totals
-            .into_iter()
-            .map(|(key, (seconds, provider, customer, backend))| {
-                json!({
-                    "key": key,
-                    "backend": backend,
-                    "runtime_seconds": seconds,
-                    "provider_cost_usd": provider,
-                    "customer_cost_usd": customer,
-                })
+        let usage = usage_rows
+            .iter()
+            .map(cost_row)
+            .collect::<Vec<crate::control_plane::costs::CostRow>>();
+        let lifecycle = lifecycle_rows
+            .iter()
+            .map(cost_row)
+            .collect::<Vec<crate::control_plane::costs::CostRow>>();
+        Ok(crate::control_plane::costs::summarize_cost_rows(
+            &usage, &lifecycle, group_by, start_at, end_at,
+        )
+        .into_iter()
+        .map(|summary| {
+            json!({
+                "key": summary.key,
+                "runtime_seconds": summary.runtime_seconds,
+                "provider_cost_usd": summary.provider_cost_usd,
+                "customer_cost_usd": summary.customer_cost_usd,
             })
-            .collect())
+        })
+        .collect())
     }
 
     /// Read one tenant-scoped page for a stable CSV export contract.
@@ -4662,8 +4541,12 @@ impl crate::authority::interfaces::AuthorityStore for ControlPlaneStore {
         scopes: &[crate::authority::models::Scope],
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<(crate::authority::models::IssuedAPIKey, String)> {
-        let requested: Vec<String> = scopes.iter().map(|scope| scope.as_str().to_string()).collect();
-        let expires_at_text = expires_at.map(|value| value.to_rfc3339_opts(SecondsFormat::Micros, true));
+        let requested: Vec<String> = scopes
+            .iter()
+            .map(|scope| scope.as_str().to_string())
+            .collect();
+        let expires_at_text =
+            expires_at.map(|value| value.to_rfc3339_opts(SecondsFormat::Micros, true));
         let value = ControlPlaneStore::issue_api_key(
             self,
             organization_id,
@@ -4686,10 +4569,7 @@ impl crate::authority::interfaces::AuthorityStore for ControlPlaneStore {
         Ok((key, secret))
     }
 
-    async fn authenticate(
-        &self,
-        secret: &str,
-    ) -> Result<crate::authority::models::Principal> {
+    async fn authenticate(&self, secret: &str) -> Result<crate::authority::models::Principal> {
         ControlPlaneStore::authenticate(self, secret).await
     }
 
