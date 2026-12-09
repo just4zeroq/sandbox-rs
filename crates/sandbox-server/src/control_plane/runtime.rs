@@ -100,6 +100,19 @@ pub trait SandboxRuntime: Send + Sync {
 
     fn session_state(&self) -> Result<SandboxSessionState, SandboxError>;
 
+    /// Whether the backend can delete a snapshot it created.
+    fn supports_delete_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Best-effort snapshot removal used to clean up an unrecorded save.
+    async fn delete_snapshot(&self, _snapshot_id: &str) -> Result<(), SandboxError> {
+        Err(SandboxError::with_kind(
+            sandbox::exceptions::ErrorKind::FeatureNotSupported,
+            "Snapshot deletion is not supported.",
+        ))
+    }
+
     /// Dispose a known owned transport, with atomic custody fencing.
     ///
     /// Backends whose sessions are plain HTTP handles have nothing to release.
@@ -107,8 +120,134 @@ pub trait SandboxRuntime: Send + Sync {
 }
 
 /// Runtime factory used when no attachment adapter is bound.
-pub type RuntimeFactory =
-    Arc<dyn Fn(&str, &Value) -> Result<Arc<dyn SandboxRuntime>, SandboxError> + Send + Sync>;
+///
+/// `Sandbox(backend, **config)` is asynchronous in Rust, so the factory
+/// returns a boxed future instead of a plain result.
+pub type RuntimeFactory = Arc<
+    dyn Fn(String, Value) -> futures::future::BoxFuture<'static, Result<Arc<dyn SandboxRuntime>, SandboxError>>
+        + Send
+        + Sync,
+>;
+
+/// The stock factory: build an SDK `Sandbox` from the runtime config.
+pub fn sdk_runtime_factory() -> RuntimeFactory {
+    Arc::new(|backend: String, config: Value| {
+        Box::pin(async move {
+            let options = sandbox_options(&config)?;
+            let sandbox = sandbox::Sandbox::create(&backend, options).await?;
+            Ok(Arc::new(sandbox) as Arc<dyn SandboxRuntime>)
+        })
+    })
+}
+
+/// Translate control-plane runtime config into SDK sandbox options.
+pub fn sandbox_options(config: &Value) -> Result<sandbox::sandbox::SandboxOptions, SandboxError> {
+    use sandbox::exceptions::{ErrorKind, SandboxError};
+    use sandbox::types::{NetworkMode, NetworkPolicy};
+
+    let mut options = sandbox::sandbox::SandboxOptions::new();
+    if let Some(preset) = config.get("preset").and_then(Value::as_str) {
+        options.preset = Some(sandbox::presets::get_preset(preset)?);
+    }
+    options.cpu = config.get("cpu").and_then(Value::as_f64);
+    options.memory_mb = config.get("memory_mb").and_then(Value::as_i64);
+    options.disk_mb = config.get("disk_mb").and_then(Value::as_i64);
+    options.gpu = config.get("gpu").and_then(Value::as_str).map(String::from);
+    options.timeout_secs = config.get("timeout_secs").and_then(Value::as_i64);
+    options.image = config.get("image").and_then(Value::as_str).map(String::from);
+    options.dockerfile = config
+        .get("dockerfile")
+        .and_then(Value::as_str)
+        .map(String::from);
+    options.app_name = config
+        .get("app_name")
+        .and_then(Value::as_str)
+        .map(String::from);
+    options.template = config
+        .get("template")
+        .and_then(Value::as_str)
+        .map(String::from);
+    options.snapshot_id = config
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .map(String::from);
+    options.workdir = config
+        .get("workdir")
+        .and_then(Value::as_str)
+        .map(String::from);
+    options.git_repo = config
+        .get("git_repo")
+        .and_then(Value::as_str)
+        .map(String::from);
+    options.git_ref = config.get("git_ref").and_then(Value::as_str).map(String::from);
+    options.allow_internet = config.get("allow_internet").and_then(Value::as_bool);
+    options.docker = config
+        .get("docker")
+        .map(|value| match value {
+            Value::Bool(flag) => *flag,
+            Value::Null => false,
+            _ => true,
+        })
+        .unwrap_or(false);
+    if let Some(env_vars) = config.get("env_vars").and_then(Value::as_object) {
+        let mut map = std::collections::BTreeMap::new();
+        for (key, value) in env_vars {
+            map.insert(key.clone(), value.as_str().unwrap_or_default().to_string());
+        }
+        options.env_vars = Some(map);
+    }
+    if let Some(network) = config.get("network").filter(|value| !value.is_null()) {
+        let mode = match network.get("mode").and_then(Value::as_str) {
+            Some("none") => NetworkMode::None,
+            Some("allowlist") => NetworkMode::Allowlist,
+            Some("public") | None => NetworkMode::Public,
+            Some(other) => {
+                return Err(SandboxError::with_kind(
+                    ErrorKind::Configuration,
+                    format!("unsupported network mode: {other}"),
+                ));
+            }
+        };
+        options.network = Some(NetworkPolicy {
+            mode,
+            domains: string_items(network.get("domains")),
+            cidrs: string_items(network.get("cidrs")),
+        });
+    }
+    if let Some(labels) = config.get("labels").and_then(Value::as_object) {
+        let mut map = std::collections::BTreeMap::new();
+        for (key, value) in labels {
+            map.insert(key.clone(), value.as_str().unwrap_or_default().to_string());
+        }
+        options.labels = Some(map);
+    }
+    if let Some(backend_options) = config.get("backend_options").and_then(Value::as_object) {
+        options.backend_options = Some(backend_options.clone().into_iter().collect());
+    }
+    if config
+        .as_object()
+        .is_some_and(|map| map.contains_key("idle_timeout_secs"))
+    {
+        return Err(SandboxError::with_kind(
+            ErrorKind::Configuration,
+            "idle_timeout_secs is a control-plane setting.",
+        ));
+    }
+    Ok(options)
+}
+
+fn string_items(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 #[async_trait]
 impl SandboxRuntime for sandbox::Sandbox {

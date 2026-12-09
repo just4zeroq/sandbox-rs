@@ -404,7 +404,7 @@ pub fn no_eligible_backend_error(
             Value::String(request.strategy.as_str().to_string()),
         );
     }
-    ControlPlaneError::new(400, "no_eligible_backend", message).with_details(Value::Object(details))
+    ControlPlaneError::new(422, "no_eligible_backend", message).with_details(Value::Object(details))
 }
 
 /// Return true only when the error is a safe, retryable placement failure.

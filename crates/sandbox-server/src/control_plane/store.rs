@@ -12,8 +12,8 @@ use chrono::Timelike;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
-use sha2::Sha256;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnection, SqlitePool, SqliteRow};
 use sqlx::{Column, Connection, Row, Sqlite, Transaction};
 use uuid::Uuid;
 
@@ -29,6 +29,18 @@ use crate::control_plane::models::{
 type HmacSha256 = Hmac<Sha256>;
 
 pub type Result<T> = std::result::Result<T, ControlPlaneError>;
+
+/// Publication callback that runs inside the creation transaction.
+///
+/// The hook performs local bookkeeping only, sharing the caller's connection so
+/// a failure rolls the running lifecycle back with the rest of the creation.
+pub trait PublishHook: Send {
+    #[allow(clippy::type_complexity)]
+    fn publish<'a>(
+        self: Box<Self>,
+        connection: &'a mut SqliteConnection,
+    ) -> futures::future::BoxFuture<'a, Result<()>>;
+}
 
 pub(crate) fn db(err: sqlx::Error) -> ControlPlaneError {
     ControlPlaneError::new(500, "database", err.to_string())
@@ -51,7 +63,8 @@ pub fn authentication(message: impl Into<String>) -> ControlPlaneError {
 }
 
 fn policy_denied(err: PolicyDeniedError) -> ControlPlaneError {
-    ControlPlaneError::new(403, "policy_denied", err.message)
+    let payload = err.payload();
+    ControlPlaneError::new(403, "policy_denied", err.message).with_details(payload)
 }
 
 /// `datetime.now(timezone.utc).isoformat()`
@@ -168,6 +181,13 @@ pub fn request_fingerprint(pepper: &[u8], payload: &Value) -> String {
     let mut mac = HmacSha256::new_from_slice(pepper).expect("HMAC accepts any key length");
     mac.update(canonical(payload).as_bytes());
     hex::encode(mac.finalize().into_bytes())
+}
+
+/// Hex-encoded SHA-256 of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 pub fn token_urlsafe(bytes: usize) -> String {
@@ -1131,7 +1151,7 @@ fn sqlite_row_to_map(row: &SqliteRow) -> Map<String, Value> {
 /// Keyword-only arguments of `set_policy`.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyUpdate {
-    pub actor_api_key_id: String,
+    pub actor_api_key_id: Option<String>,
     pub max_concurrent_sandboxes: Option<i64>,
     pub hourly_spend_limit_usd: Option<String>,
     pub daily_spend_limit_usd: Option<String>,
@@ -1144,7 +1164,7 @@ pub struct PolicyUpdate {
 /// Keyword-only arguments of `set_alert_configuration`.
 #[derive(Debug, Clone)]
 pub struct AlertUpdate {
-    pub actor_api_key_id: String,
+    pub actor_api_key_id: Option<String>,
     pub budget_threshold_percent: Option<i64>,
     pub repeated_failures_count: Option<i64>,
     pub repeated_failures_window_minutes: i64,
@@ -1161,7 +1181,7 @@ pub struct AlertUpdate {
 /// Keyword-only arguments of `set_retention_policy`.
 #[derive(Debug, Clone)]
 pub struct RetentionUpdate {
-    pub actor_api_key_id: String,
+    pub actor_api_key_id: Option<String>,
     pub operational_days: i64,
     pub audit_days: i64,
     pub timestamp: Option<String>,
@@ -1249,7 +1269,7 @@ impl ControlPlaneStore {
         .bind(gpus.map(|values| canonical(&json!(values))))
         .bind(update.max_sandbox_lifetime_secs)
         .bind(&updated_at)
-        .bind(&update.actor_api_key_id)
+        .bind(update.actor_api_key_id.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(db)?;
@@ -1440,7 +1460,7 @@ impl ControlPlaneStore {
         .bind(i64::from(update.unexpected_exit_enabled))
         .bind(update.stale_observation_secs)
         .bind(&updated_at)
-        .bind(&update.actor_api_key_id)
+        .bind(update.actor_api_key_id.as_deref())
         .bind(i64::from(update.update_unexpected_exit_enabled))
         .bind(i64::from(update.update_stale_observation_secs))
         .execute(&mut *tx)
@@ -1634,7 +1654,7 @@ impl ControlPlaneStore {
         .bind(update.operational_days)
         .bind(update.audit_days)
         .bind(&updated_at)
-        .bind(&update.actor_api_key_id)
+        .bind(update.actor_api_key_id.as_deref())
         .execute(&self.pool)
         .await
         .map_err(db)?;
@@ -2432,6 +2452,7 @@ impl ControlPlaneStore {
         provider_uid: Option<&str>,
         timestamp: Option<&str>,
         hourly_rate_usd: Option<&str>,
+        publish: Option<Box<dyn PublishHook>>,
     ) -> Result<()> {
         let completed_at = timestamp.map(str::to_string).unwrap_or_else(now);
         let error_json = error.map(canonical);
@@ -2532,6 +2553,11 @@ impl ControlPlaneStore {
         .map_err(db)?;
         if status != "running" {
             self.invalidate_attachment(&mut tx, sandbox_id).await?;
+        }
+        // Runtime publication joins this transaction: a failure rolls the
+        // running lifecycle back instead of leaving an unrecorded sandbox.
+        if let Some(publish) = publish {
+            publish.publish(&mut *tx).await?;
         }
         tx.commit().await.map_err(db)?;
         Ok(())
@@ -4595,4 +4621,150 @@ impl ControlPlaneStore {
             .map(Value::Object)
             .collect())
     }
+}
+
+/// The control-plane store is the single source of tenant identity.
+///
+/// In the reference implementation one `SQLiteStore` satisfies both the
+/// control-plane and the authority interfaces; the Rust port keeps exactly the
+/// same schema so the hosted-jobs service and the control plane agree on
+/// organizations, API keys, and audit rows.
+#[async_trait::async_trait]
+impl crate::authority::interfaces::AuthorityStore for ControlPlaneStore {
+    async fn create_organization(
+        &self,
+        name: &str,
+    ) -> Result<crate::authority::models::Organization> {
+        let value = ControlPlaneStore::create_organization(self, name).await?;
+        Ok(organization_from_value(&value))
+    }
+
+    async fn get_organization(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::authority::models::Organization>> {
+        let row = sqlx::query("SELECT id, name, created_at FROM organizations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(row.map(|row| crate::authority::models::Organization {
+            id: row.get::<String, _>("id"),
+            name: row.get::<String, _>("name"),
+            created_at: parse_time(&row.get::<String, _>("created_at")).unwrap_or_else(Utc::now),
+        }))
+    }
+
+    async fn issue_api_key(
+        &self,
+        organization_id: &str,
+        name: &str,
+        scopes: &[crate::authority::models::Scope],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<(crate::authority::models::IssuedAPIKey, String)> {
+        let requested: Vec<String> = scopes.iter().map(|scope| scope.as_str().to_string()).collect();
+        let expires_at_text = expires_at.map(|value| value.to_rfc3339_opts(SecondsFormat::Micros, true));
+        let value = ControlPlaneStore::issue_api_key(
+            self,
+            organization_id,
+            name,
+            &requested,
+            expires_at_text.as_deref(),
+        )
+        .await?;
+        let key = crate::authority::models::IssuedAPIKey {
+            id: value_text(&value, "id"),
+            organization_id: organization_id.to_string(),
+            name: name.trim().to_string(),
+            key_prefix: value_text(&value, "prefix"),
+            scopes: scopes.to_vec(),
+            created_at: parse_time(&value_text(&value, "created_at")).unwrap_or_else(Utc::now),
+            expires_at,
+            revoked_at: None,
+        };
+        let secret = value_text(&value, "secret");
+        Ok((key, secret))
+    }
+
+    async fn authenticate(
+        &self,
+        secret: &str,
+    ) -> Result<crate::authority::models::Principal> {
+        ControlPlaneStore::authenticate(self, secret).await
+    }
+
+    async fn revoke_api_key(&self, organization_id: &str, key_id: &str) -> Result<()> {
+        ControlPlaneStore::revoke_api_key(self, organization_id, key_id).await
+    }
+
+    async fn list_api_keys(
+        &self,
+        organization_id: &str,
+    ) -> Result<Vec<crate::authority::models::IssuedAPIKey>> {
+        let values = ControlPlaneStore::list_api_keys(self, organization_id).await?;
+        Ok(values
+            .iter()
+            .map(|value| crate::authority::models::IssuedAPIKey {
+                id: value_text(value, "id"),
+                organization_id: organization_id.to_string(),
+                name: value_text(value, "name"),
+                key_prefix: value_text(value, "prefix"),
+                scopes: value
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(crate::authority::models::Scope::parse)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                created_at: parse_time(&value_text(value, "created_at")).unwrap_or_else(Utc::now),
+                expires_at: value
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_time),
+                revoked_at: value
+                    .get("revoked_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_time),
+            })
+            .collect())
+    }
+
+    async fn record_audit(&self, event: crate::authority::models::AuditEvent) -> Result<()> {
+        ControlPlaneStore::record_audit(
+            self,
+            &event.organization_id,
+            &event.action,
+            &event.outcome,
+            &event
+                .created_at
+                .to_rfc3339_opts(SecondsFormat::Micros, true),
+            event.api_key_id.as_deref(),
+            event.session_id.as_deref(),
+            event.resource_type.as_deref(),
+            event.resource_id.as_deref(),
+            Some(&event.details),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+fn organization_from_value(value: &Value) -> crate::authority::models::Organization {
+    crate::authority::models::Organization {
+        id: value_text(value, "id"),
+        name: value_text(value, "name"),
+        created_at: parse_time(&value_text(value, "created_at")).unwrap_or_else(Utc::now),
+    }
+}
+
+fn value_text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }

@@ -20,11 +20,13 @@ pub mod runtime;
 pub mod security;
 pub mod service;
 pub mod store;
+#[cfg(test)]
+pub mod test_support;
 pub mod webhooks;
 
-pub use api::{ApiState, router as create_app};
+pub use api::{ApiOptions, ApiState, router as create_app};
 pub use models::{AlertConfiguration, OrganizationPolicy, SandboxRecord};
 pub use router::{BackendRouter, PlacementRequest, PlacementStrategy};
 pub use runtime::{AgentOptions, SandboxRuntime};
-pub use service::ControlPlaneService;
+pub use service::{ControlPlaneOptions, ControlPlaneService};
 pub use store::ControlPlaneStore;

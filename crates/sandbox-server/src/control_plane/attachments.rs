@@ -904,6 +904,20 @@ pub trait AttachmentAdapter: Send + Sync {
         ))
     }
 
+    /// Bound-runtime creation. `None` means creation is not configured.
+    fn create(
+        &self,
+        _binding: &ProviderBinding,
+        _config: serde_json::Value,
+    ) -> Option<
+        futures::future::BoxFuture<
+            'static,
+            Result<Arc<dyn SandboxRuntime>, sandbox::exceptions::SandboxError>,
+        >,
+    > {
+        None
+    }
+
     fn describe(
         &self,
         runtime: &Arc<dyn SandboxRuntime>,
@@ -979,8 +993,10 @@ pub struct AttachmentCoordinator {
 ///
 /// The callback must perform local bookkeeping only, without provider I/O or
 /// database commits. This closes the resolve-to-install termination gap.
-pub type InstallFn<'a> =
-    dyn Fn(&Arc<dyn SandboxRuntime>, &AttachmentRecord, &Arc<ProviderBinding>) + 'a;
+pub type InstallFn<'a> = dyn Fn(&Arc<dyn SandboxRuntime>, &AttachmentRecord, &Arc<ProviderBinding>)
+    + Send
+    + Sync
+    + 'a;
 
 impl AttachmentCoordinator {
     pub fn new(
@@ -1065,29 +1081,62 @@ impl AttachmentCoordinator {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|_| AttachmentError::conflict("Attachment transaction must be retried."))?;
+        let record = self
+            .publish_created_in(
+                &mut tx,
+                principal,
+                sandbox_id,
+                runtime,
+                binding_id,
+                expected_generation,
+                remote_workdir,
+                incarnation,
+                scope,
+            )
+            .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(record)
+    }
+
+    /// Publication body inside a caller's transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_created_in(
+        &self,
+        connection: &mut SqliteConnection,
+        principal: &Principal,
+        sandbox_id: &str,
+        runtime: &Arc<dyn SandboxRuntime>,
+        binding_id: &str,
+        expected_generation: i64,
+        remote_workdir: Option<&str>,
+        incarnation: Option<&str>,
+        scope: &str,
+    ) -> Result<AttachmentRecord, AttachmentError> {
+        Self::require(principal, scope)?;
+        let binding = self
+            .bindings
+            .binding_for(&principal.organization_id, binding_id)
+            .await?;
         let authority = self
-            .authority(&mut tx, &principal.organization_id, sandbox_id)
+            .authority(connection, &principal.organization_id, sandbox_id)
             .await?;
         self.adapter.verify_created(runtime, &binding)?;
         let descriptor = self
             .adapter
             .describe(runtime, &binding, remote_workdir, incarnation)?;
         self.bindings
-            .resolve(&principal.organization_id, &descriptor, Some(&mut *tx))
+            .resolve(&principal.organization_id, &descriptor, Some(&mut *connection))
             .await?;
         Self::match_authority(&authority, &descriptor)?;
-        let record = self
-            .repository
+        self.repository
             .publish(
-                &mut *tx,
+                connection,
                 &principal.organization_id,
                 sandbox_id,
                 &descriptor,
                 expected_generation,
             )
-            .await?;
-        tx.commit().await.map_err(db)?;
-        Ok(record)
+            .await
     }
 
     /// Resolve and optionally install under the final authority transaction.

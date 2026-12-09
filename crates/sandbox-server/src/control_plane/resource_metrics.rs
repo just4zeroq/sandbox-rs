@@ -20,7 +20,11 @@ pub trait ResourceSampler: Send + Sync {
     async fn resource_usage(&self) -> Value;
 }
 
-pub type TargetList = Arc<dyn Fn() -> Vec<(SandboxRecord, Arc<dyn ResourceSampler>)> + Send + Sync>;
+pub type TargetList = Arc<
+    dyn Fn() -> BoxFuture<'static, Vec<(SandboxRecord, Arc<dyn ResourceSampler>)>>
+        + Send
+        + Sync,
+>;
 pub type SampleSink = Arc<dyn Fn(String, String, Value) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
 
@@ -258,7 +262,7 @@ async fn tick(
             Some(checked) => current - checked >= interval,
         };
         if needs_discovery {
-            state.cached_targets = targets();
+            state.cached_targets = targets().await;
             state.targets_checked_at = Some(current);
         }
         let ids: BTreeSet<String> = state

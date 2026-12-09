@@ -16,7 +16,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 use tower_http::trace::TraceLayer;
 
 use authority::interfaces::AuthorityStore;
-use authority::store::{InMemoryAuthorityStore, SQLiteAuthorityStore};
+use authority::store::InMemoryAuthorityStore;
 use common::coordination::{LeaseCoordinator, SQLiteLeaseCoordinator};
 use control_plane::{ControlPlaneService, ControlPlaneStore};
 use jobs::{HostedJobConfiguration, JobRepository, SQLiteJobRepository, hosted_job_hmac};
@@ -102,11 +102,11 @@ async fn main() -> anyhow::Result<()> {
         .connect(&cli.database)
         .await?;
 
-    let authority_store = Arc::new(SQLiteAuthorityStore::new(pool.clone()));
-    authority_store.migrate().await?;
-    let authority: Arc<dyn AuthorityStore> = authority_store;
+    // One schema owns tenant identity: the control-plane store also implements
+    // the authority interface, exactly like the single reference store.
     let control_store = ControlPlaneStore::new(pool.clone());
     control_store.migrate().await?;
+    let authority: Arc<dyn AuthorityStore> = Arc::new(control_store.clone());
 
     let hmac_secret = std::env::var("SANDBOX_JOB_HMAC_SECRET")
         .map(|value| value.into_bytes())
@@ -121,11 +121,13 @@ async fn main() -> anyhow::Result<()> {
     lease_coordinator.initialize().await?;
     let coordinator: Arc<dyn LeaseCoordinator> = Arc::new(lease_coordinator);
 
-    let cp_service = Arc::new(ControlPlaneService::new(
-        control_store,
-        authority.clone(),
-        coordinator,
-    ));
+    let cp_options = control_plane::ControlPlaneOptions {
+        lease_coordinator: Some(coordinator.clone()),
+        ..Default::default()
+    };
+    let cp_service = ControlPlaneService::new(control_store, authority.clone(), cp_options)
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    cp_service.start_supervision().await;
     let job_configuration = HostedJobConfiguration {
         bindings: Vec::new(),
         submit_bindings: BTreeMap::new(),
@@ -143,7 +145,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/dashboard/local", get(dashboard))
         .route("/static/dashboard.css", get(css_response))
         .route("/static/dashboard.js", get(js_response))
-        .merge(control_plane::create_app(cp_service))
+        .merge(control_plane::create_app(
+            cp_service,
+            control_plane::ApiOptions::default(),
+        ))
         .merge(jobs_router)
         .layer(TraceLayer::new_for_http());
 
