@@ -791,6 +791,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn capabilities_match_the_reference_declarations() {
+        let expected = [
+            ("daytona", true, true, true, false, true),
+            ("e2b", false, false, false, false, true),
+            ("novita", false, false, false, false, false),
+            ("boxd", false, false, false, false, true),
+            ("maritime", false, false, false, false, false),
+            ("tensorlake", true, false, false, true, true),
+            ("modal", true, true, false, false, true),
+            ("runpod", false, false, false, false, true),
+            ("kubernetes", true, true, true, false, false),
+            ("gcp_batch", false, false, false, false, false),
+        ];
+        // (name, image_based, dockerfile, docker, suspend_wake, resource_usage)
+        for (name, image, dockerfile, docker, suspend, usage) in expected {
+            let caps = provider_for(name).expect(name).caps;
+            assert_eq!(caps.image_based, image, "{name} image_based");
+            assert_eq!(caps.dockerfile, dockerfile, "{name} dockerfile");
+            assert_eq!(caps.docker, docker, "{name} docker");
+            assert_eq!(caps.suspend_wake, suspend, "{name} suspend_wake");
+            assert_eq!(caps.resource_usage, usage, "{name} resource_usage");
+        }
+        let gcp = provider_for("gcp_batch").expect("gcp_batch").caps;
+        assert!(!gcp.commands && !gcp.sessions && !gcp.directory_transfer);
+        let e2b = provider_for("e2b").expect("e2b").caps;
+        assert!(e2b.expose_port && e2b.network_modes.is_empty());
+        let tensorlake = provider_for("tensorlake").expect("tensorlake").caps;
+        assert_eq!(tensorlake.snapshot_kinds.len(), 2);
+    }
+
     #[tokio::test]
     async fn gcp_batch_refuses_interactive_create_and_resume() {
         let client = client("gcp_batch");
