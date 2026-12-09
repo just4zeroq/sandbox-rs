@@ -1340,12 +1340,10 @@ impl ControlPlaneStore {
         organization_id: &str,
         timestamp: Option<&str>,
     ) -> Result<Value> {
-        let when =
-            parse_time(timestamp.unwrap_or(&now())).ok_or_else(|| invalid("invalid timestamp"))?;
-        let hour_start = when.format("%Y-%m-%dT%H:00:00").to_string();
-        let hour_start = parse_time(&format!("{hour_start}+00:00")).unwrap_or(when);
-        let day_start =
-            parse_time(&format!("{}+00:00", when.format("%Y-%m-%dT00:00:00"))).unwrap_or(when);
+        let (when, hour_start, day_start) = crate::control_plane::policy::spend_window_starts(
+            timestamp.unwrap_or(&now()),
+        )
+        .ok_or_else(|| invalid("invalid timestamp"))?;
         let policy = self.get_policy(organization_id).await?;
         let mut conn = self.immediate().await?;
         let mut tx = self.begin(&mut conn).await?;
