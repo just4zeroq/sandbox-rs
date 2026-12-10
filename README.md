@@ -135,12 +135,21 @@ BESPOKE_ALLOWED_BACKENDS=local ./sandbox-server
 
 ## Known limitations
 
-- Cloud providers beyond the generic HTTP session still lack per-SDK control
-  APIs (Modal `control()`, per-provider snapshot CRUD, image build, label-based
-  `list_sandboxes`). These methods currently return `FeatureNotSupportedError`.
+- The optional provider capabilities are implemented over the same HTTP
+  gateway contract as sessions, not the vendors' native SDKs. Availability by
+  provider: `control()` / app / image APIs are Modal-only; snapshot create/get
+  is Daytona-only; snapshot list/delete is Daytona + Tensorlake;
+  `list_sandboxes` is Daytona/Kubernetes/Maritime/Modal/Tensorlake. Every other
+  combination returns `FeatureNotSupportedError`. The gateway endpoint paths
+  are a Rust-side convention — they have not been exercised against a real
+  Modal/Daytona deployment, only in-process HTTP stubs.
+- Python's Modal `control()` opens a fresh gRPC client per call and enforces a
+  hard per-operation deadline. Rust applies the deadline with `tokio::time::timeout`
+  over the gateway request but keeps credentials in request headers.
 - Kubernetes/GCP Batch interactive sandbox creation is not implemented; the
   job dispatch path is. The Batch client has no local ADC signing.
-- The Kubernetes and GCP Batch clients are covered by in-process HTTP stub
-  tests only; they have not been smoke-tested against a live cluster/project.
+- The Kubernetes, GCP Batch, and provider-capability clients are covered by
+  in-process HTTP stub tests only; they have not been smoke-tested against a
+  live cluster/project.
 - This is a port of the Python `sandbox-router`; its pytest suite is the
   behavioral reference when in doubt.
