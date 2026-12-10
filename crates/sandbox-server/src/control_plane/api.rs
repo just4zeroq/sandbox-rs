@@ -1708,30 +1708,13 @@ async fn create_organization(
             "name must be 1 to 200 characters",
         );
     }
-    match crate::authority::interfaces::AuthorityStore::create_organization(
-        state.service.authority.as_ref(),
-        &name,
-    )
-    .await
-    {
-        Ok(organization) => {
-            let key = state
-                .service
-                .issue_api_key(
-                    &Principal::new(organization.id.clone()),
-                    "Initial key",
-                    &["*".to_string()],
-                    None,
-                )
-                .await;
-            match key {
-                Ok(issued) => created(json!({
-                    "organization": serde_json::to_value(&organization).unwrap_or_else(|_| json!({})),
-                    "api_key": issued,
-                })),
-                Err(error) => problem(error),
-            }
-        }
+    // The admin header is the only credential here: bootstrap must not go
+    // through `issue_api_key`, which requires the very scope it is creating.
+    match state.service.bootstrap_organization(&name).await {
+        Ok((organization, api_key)) => created(json!({
+            "organization": organization,
+            "api_key": api_key,
+        })),
         Err(error) => problem(error),
     }
 }
@@ -3284,6 +3267,47 @@ mod tests {
             crate::control_plane::test_support::column_text(&rows[0], "error").unwrap_or_default();
         assert!(!stored.contains("SUPER_SECRET"));
         lifecycle.plane.service.close().await;
+    }
+
+    #[tokio::test]
+    async fn organization_bootstrap_works_over_http_without_an_api_key() {
+        let plane = TestPlane::open(options()).await;
+        let app = router(
+            Arc::clone(&plane.service),
+            ApiOptions {
+                admin_token: Some("admin".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/organizations")
+            .header("content-type", "application/json")
+            .header("x-control-plane-admin", "admin")
+            .body(Body::from(json!({"name": "Fresh"}).to_string()))
+            .expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let payload: Value = serde_json::from_slice(&bytes).expect("json");
+        let secret = payload["api_key"]["secret"]
+            .as_str()
+            .expect("initial key secret")
+            .to_string();
+
+        let session = Request::builder()
+            .uri("/v1/session")
+            .header("authorization", format!("Bearer {secret}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = app.oneshot(session).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
