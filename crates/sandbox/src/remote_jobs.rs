@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -308,6 +309,186 @@ impl RemoteJobClient {
             .to_string())
     }
 
+    /// Stream incremental log chunks over SSE.
+    ///
+    /// Mirrors the reference `stream_logs`: bounded frame/line/total sizes,
+    /// `message` frames carry a `chunk`, `done` closes the stream and `error`
+    /// frames surface as a stream error rather than being silently dropped.
+    pub async fn stream_logs(
+        &self,
+        job_id: &str,
+        tail: i32,
+        follow: bool,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<String, RemoteSandboxError>>,
+        RemoteSandboxError,
+    > {
+        if !(0..=1000).contains(&tail) {
+            return Err(stream_error(
+                "tail must be an integer between 0 and 1000",
+                "invalid_request",
+            ));
+        }
+        let url = format!(
+            "{}/v1/jobs/{}/logs/stream?tail={}&follow={}",
+            self.base_url,
+            urlencode(job_id),
+            tail,
+            if follow { "true" } else { "false" }
+        );
+        let mut request = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(key) = &self.api_key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = request.send().await.map_err(|_| {
+            stream_error(
+                "Hosted-job transport unavailable; remote outcome unknown",
+                "connection",
+            )
+        })?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(RemoteSandboxError {
+                message: "Hosted-job HTTP request rejected".to_string(),
+                status: Some(status),
+                code: Some("http_status".to_string()),
+            });
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !content_type.starts_with("text/event-stream") {
+            return Err(stream_error(
+                "Invalid hosted-job log stream content type",
+                "invalid_response",
+            ));
+        }
+
+        let chunks: Box<dyn futures::Stream<Item = Result<Vec<u8>, ()>> + Unpin + Send> = Box::new(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec()).map_err(|_| ())),
+        );
+        let state = LogStreamState {
+            chunks,
+            buffer: Vec::new(),
+            event_name: String::new(),
+            data_lines: Vec::new(),
+            frame_bytes: 0,
+            total_bytes: 0,
+            done: false,
+        };
+        Ok(Box::pin(futures::stream::unfold(
+            state,
+            |mut state| async move {
+                loop {
+                    if state.done {
+                        return None;
+                    }
+                    if let Some(index) = state.buffer.iter().position(|byte| *byte == b'\n') {
+                        let raw: Vec<u8> = state.buffer.drain(..=index).collect();
+                        if raw.len() > MAX_SSE_LINE_BYTES {
+                            state.done = true;
+                            return Some((
+                                Err(stream_error(
+                                    "Hosted-job log stream line limit exceeded",
+                                    "invalid_response",
+                                )),
+                                state,
+                            ));
+                        }
+                        let Ok(line) = String::from_utf8(raw) else {
+                            state.done = true;
+                            return Some((
+                                Err(stream_error(
+                                    "Invalid UTF-8 in hosted-job log stream",
+                                    "invalid_response",
+                                )),
+                                state,
+                            ));
+                        };
+                        let stripped = line.trim_end_matches(['\r', '\n']);
+                        if stripped.is_empty() {
+                            match state.dispatch() {
+                                Ok(Some(chunk)) => return Some((Ok(chunk), state)),
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    state.done = true;
+                                    return Some((Err(error), state));
+                                }
+                            }
+                        }
+                        if stripped.starts_with(':') {
+                            continue;
+                        }
+                        state.frame_bytes += stripped.len() + 1;
+                        if state.frame_bytes > MAX_SSE_FRAME_BYTES {
+                            state.done = true;
+                            return Some((
+                                Err(stream_error(
+                                    "Hosted-job log stream frame limit exceeded",
+                                    "invalid_response",
+                                )),
+                                state,
+                            ));
+                        }
+                        if let Some((field, value)) = stripped.split_once(':') {
+                            let value = value.strip_prefix(' ').unwrap_or(value);
+                            match field {
+                                "event" => state.event_name = value.to_string(),
+                                "data" => state.data_lines.push(value.to_string()),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    match state.chunks.next().await {
+                        Some(Ok(bytes)) => {
+                            state.total_bytes += bytes.len();
+                            if state.total_bytes > MAX_SSE_RESPONSE_BYTES
+                                || state.buffer.len() + bytes.len() > MAX_SSE_LINE_BYTES
+                            {
+                                state.done = true;
+                                return Some((
+                                    Err(stream_error(
+                                        "Hosted-job log stream size limit exceeded",
+                                        "invalid_response",
+                                    )),
+                                    state,
+                                ));
+                            }
+                            state.buffer.extend_from_slice(&bytes);
+                        }
+                        Some(Err(())) => {
+                            state.done = true;
+                            return Some((
+                                Err(stream_error(
+                                    "Hosted-job log stream interrupted",
+                                    "connection",
+                                )),
+                                state,
+                            ));
+                        }
+                        None => {
+                            if !state.data_lines.is_empty() {
+                                if let Ok(Some(chunk)) = state.dispatch() {
+                                    return Some((Ok(chunk), state));
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                }
+            },
+        )))
+    }
+
     pub async fn wait(
         &self,
         job_id: &str,
@@ -354,6 +535,131 @@ impl RemoteJobClient {
     }
 }
 
+const MAX_SSE_LINE_BYTES: usize = 128 * 1024;
+const MAX_SSE_FRAME_BYTES: usize = 256 * 1024;
+const MAX_SSE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+fn stream_error(message: impl Into<String>, code: &str) -> RemoteSandboxError {
+    RemoteSandboxError {
+        message: message.into(),
+        status: None,
+        code: Some(code.to_string()),
+    }
+}
+
+fn invalid_frame() -> RemoteSandboxError {
+    stream_error("Invalid hosted-job log stream frame", "invalid_response")
+}
+
+struct LogStreamState {
+    chunks: Box<dyn futures::Stream<Item = Result<Vec<u8>, ()>> + Unpin + Send>,
+    buffer: Vec<u8>,
+    event_name: String,
+    data_lines: Vec<String>,
+    frame_bytes: usize,
+    total_bytes: usize,
+    done: bool,
+}
+
+impl LogStreamState {
+    fn dispatch(&mut self) -> Result<Option<String>, RemoteSandboxError> {
+        if self.data_lines.is_empty() {
+            self.event_name.clear();
+            self.frame_bytes = 0;
+            return Ok(None);
+        }
+        let name = std::mem::take(&mut self.event_name);
+        let data = std::mem::take(&mut self.data_lines).join("\n");
+        self.frame_bytes = 0;
+        let payload: Value = serde_json::from_str(&data).map_err(|_| invalid_frame())?;
+        if !payload.is_object() {
+            return Err(invalid_frame());
+        }
+        match name.as_str() {
+            "done" => {
+                self.done = true;
+                Ok(None)
+            }
+            "error" => {
+                self.done = true;
+                Err(stream_error("Hosted-job log stream failed", "stream_error"))
+            }
+            "message" | "" => payload
+                .get("chunk")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .map(Some)
+                .ok_or_else(invalid_frame),
+            _ => Err(stream_error(
+                "Invalid hosted-job log stream event",
+                "invalid_response",
+            )),
+        }
+    }
+}
+
 fn urlencode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn sse_client(frames: &'static str) -> RemoteJobClient {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{frames}"
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+        });
+        RemoteJobClient::new(&format!("http://{address}"), None).expect("client")
+    }
+
+    #[tokio::test]
+    async fn stream_logs_yields_message_chunks_until_done() {
+        let client = sse_client(
+            "event: message\ndata: {\"chunk\":\"hello\"}\n\n\
+             event: message\ndata: {\"chunk\":\" world\"}\n\n\
+             event: done\ndata: {\"done\":true}\n\n",
+        );
+        let stream = client
+            .stream_logs("job_1", 100, false)
+            .await
+            .expect("stream");
+        let items: Vec<Result<String, RemoteSandboxError>> = stream.collect().await;
+        let chunks: Vec<String> = items.into_iter().map(|item| item.expect("chunk")).collect();
+        assert_eq!(chunks, vec!["hello", " world"]);
+    }
+
+    #[tokio::test]
+    async fn stream_logs_surfaces_error_frames() {
+        let client = sse_client("event: error\ndata: {\"error\":\"boom\"}\n\n");
+        let stream = client.stream_logs("job_1", 0, true).await.expect("stream");
+        let items: Vec<Result<String, RemoteSandboxError>> = stream.collect().await;
+        assert_eq!(items.len(), 1);
+        let error = items[0].as_ref().err().expect("stream error");
+        assert_eq!(error.code.as_deref(), Some("stream_error"));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_validates_tail_before_the_request() {
+        let client = RemoteJobClient::new("http://127.0.0.1:1", None).expect("client");
+        for tail in [-1, 1001] {
+            let error = client
+                .stream_logs("job_1", tail, false)
+                .await
+                .err()
+                .expect("invalid tail");
+            assert_eq!(error.code.as_deref(), Some("invalid_request"));
+        }
+    }
 }
