@@ -17,8 +17,8 @@ use super::provider_semantics::{self, Provider};
 use crate::exceptions::{SandboxError, constructors};
 use crate::protocols::{SandboxBackendClient, SandboxBackendSession};
 use crate::types::{
-    BackendCapabilities, ExposedPort, FileInfo, SandboxConfig, SandboxResult, SnapshotInfo,
-    SnapshotKind,
+    BackendCapabilities, ExposedPort, FileInfo, NetworkPolicy, SandboxConfig, SandboxResult,
+    SnapshotInfo, SnapshotKind,
 };
 
 /// Provider-specific settings for the HTTP backends.
@@ -748,6 +748,21 @@ impl SandboxBackendSession for CloudSession {
         Ok(data)
     }
 
+    // `Sandbox` gates these on capabilities, but the session itself must
+    // still implement them: the protocol defaults are feature errors and
+    // would make every advertised suspend/wake backend a no-op.
+    async fn suspend(&self) -> Result<(), SandboxError> {
+        self.change_state("suspend", "suspend").await
+    }
+
+    async fn wake(&self) -> Result<(), SandboxError> {
+        self.change_state("wake", "resume").await
+    }
+
+    async fn set_network(&self, policy: &NetworkPolicy) -> Result<(), SandboxError> {
+        CloudSession::set_network(self, policy).await
+    }
+
     async fn destroy(&self) -> Result<(), SandboxError> {
         let response = self
             .client
@@ -766,7 +781,7 @@ impl SandboxBackendSession for CloudSession {
 }
 
 impl CloudSession {
-    async fn set_network(&self, policy: &crate::types::NetworkPolicy) -> Result<(), SandboxError> {
+    async fn set_network(&self, policy: &NetworkPolicy) -> Result<(), SandboxError> {
         self.client
             .request_json(
                 reqwest::Method::PATCH,
@@ -777,12 +792,45 @@ impl CloudSession {
             .map_err(|e| e.op("set_network"))?;
         Ok(())
     }
+
+    /// Tensorlake's SDK maps `suspend()`/`resume()` onto the sandbox's own
+    /// state endpoints. Only providers declaring the capability take this
+    /// path; the rest keep the protocol's feature error.
+    async fn change_state(&self, op: &str, endpoint: &str) -> Result<(), SandboxError> {
+        if !self.client.provider.caps.suspend_wake {
+            return Err(
+                constructors::feature("This backend does not support suspend/wake")
+                    .backend(self.client.provider.name)
+                    .op(op),
+            );
+        }
+        self.client
+            .request_json(
+                reqwest::Method::POST,
+                &format!("{}/{endpoint}", self.base()),
+                None,
+            )
+            .await
+            .map_err(|e| e.op(op))?;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl crate::protocols::SandboxNetworkBackend for CloudSession {
-    async fn set_network(&self, policy: &crate::types::NetworkPolicy) -> Result<(), SandboxError> {
+    async fn set_network(&self, policy: &NetworkPolicy) -> Result<(), SandboxError> {
         CloudSession::set_network(self, policy).await
+    }
+}
+
+#[async_trait]
+impl crate::protocols::SandboxSuspendBackend for CloudSession {
+    async fn suspend(&self) -> Result<(), SandboxError> {
+        self.change_state("suspend", "suspend").await
+    }
+
+    async fn wake(&self) -> Result<(), SandboxError> {
+        self.change_state("wake", "resume").await
     }
 }
 
@@ -944,5 +992,66 @@ mod tests {
             "create",
         );
         assert!(!error.message.contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn tensorlake_suspend_and_wake_hit_the_state_endpoints() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buffer = [0u8; 4096];
+                let size = stream.read(&mut buffer).expect("read");
+                sender
+                    .send(String::from_utf8_lossy(&buffer[..size]).to_string())
+                    .expect("send");
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .expect("write");
+            }
+        });
+
+        let mut client = client("tensorlake");
+        client.base_url = format!("http://{address}");
+        let session = CloudSession {
+            client,
+            sandbox_id: "sbx_9".into(),
+            config: SandboxConfig::new("tensorlake"),
+        };
+        SandboxBackendSession::suspend(&session)
+            .await
+            .expect("suspend");
+        SandboxBackendSession::wake(&session).await.expect("wake");
+
+        let suspend = receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("suspend request");
+        let wake = receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("wake request");
+        assert!(
+            suspend.starts_with("POST /sandboxes/sbx_9/suspend "),
+            "{suspend}"
+        );
+        assert!(wake.starts_with("POST /sandboxes/sbx_9/resume "), "{wake}");
+    }
+
+    #[tokio::test]
+    async fn providers_without_suspend_keep_the_feature_error() {
+        for name in ["e2b", "modal", "novita"] {
+            let session = session(name);
+            let error = SandboxBackendSession::suspend(&session)
+                .await
+                .err()
+                .expect(name);
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{name}");
+            assert_eq!(error.op.as_deref(), Some("suspend"));
+        }
     }
 }
