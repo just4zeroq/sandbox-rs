@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use sqlx::sqlite::SqlitePoolOptions;
 
 use crate::authority::interfaces::AuthorityStore;
@@ -299,15 +300,22 @@ async fn serve_postgres(configuration: ServerConfiguration, url: String) -> anyh
     let mut app = create_app(Arc::clone(&service), api_options(&configuration));
     // Both APIs share the same pool, so the same organizations, API keys and
     // audit rows serve the jobs routes as serve the sandbox routes.
-    if let Some(secret) = job_hmac_secret()? {
+    if let Some(configuration) = job_configuration_from_environment(&environment())? {
         use crate::jobs::{PostgresHostedJobRepository, hosted_job_hmac};
 
         let repository: Arc<dyn crate::jobs::JobRepository> = Arc::new(
-            PostgresHostedJobRepository::new(pool.clone(), hosted_job_hmac(&secret))
-                .await
-                .map_err(|error| anyhow::anyhow!(error.message))?,
+            PostgresHostedJobRepository::new(
+                pool.clone(),
+                hosted_job_hmac(&configuration.hmac_secret),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?,
         );
-        app = app.merge(jobs_router(repository, Arc::clone(&authority), secret)?);
+        app = app.merge(jobs_router(
+            repository,
+            Arc::clone(&authority),
+            configuration,
+        )?);
     }
     let app = app.layer(tower_http::trace::TraceLayer::new_for_http());
     let address = format!("{}:{}", configuration.host, configuration.port);
@@ -328,43 +336,195 @@ async fn build_jobs_router(
 ) -> anyhow::Result<Option<axum::Router>> {
     use crate::jobs::{SQLiteJobRepository, hosted_job_hmac};
 
-    let Some(hmac_secret) = job_hmac_secret()? else {
+    let Some(configuration) = job_configuration_from_environment(&environment())? else {
         return Ok(None);
     };
     let repository: Arc<dyn crate::jobs::JobRepository> = Arc::new(
-        SQLiteJobRepository::new(store.pool().clone(), hosted_job_hmac(&hmac_secret)).await?,
+        SQLiteJobRepository::new(
+            store.pool().clone(),
+            hosted_job_hmac(&configuration.hmac_secret),
+        )
+        .await?,
     );
-    Ok(Some(jobs_router(repository, authority, hmac_secret)?))
+    Ok(Some(jobs_router(repository, authority, configuration)?))
 }
 
-/// The hosted-job routes are enabled only by a signing secret.
-fn job_hmac_secret() -> anyhow::Result<Option<Vec<u8>>> {
-    let Ok(secret) = std::env::var("SANDBOX_JOB_HMAC_SECRET") else {
+#[derive(Debug, Deserialize)]
+struct RegionCandidateConfig {
+    region: String,
+    #[serde(default)]
+    network: Option<String>,
+    #[serde(default)]
+    subnetwork: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JobBindingConfig {
+    id: String,
+    version: i32,
+    backend: String,
+    account: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    cluster: Option<String>,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    organizations: Vec<String>,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    regions: Option<Vec<RegionCandidateConfig>>,
+    #[serde(default)]
+    region_quota: Option<BTreeMap<String, f64>>,
+}
+
+/// Build the hosted-job configuration from operator-supplied bindings.
+///
+/// `SANDBOX_JOB_HMAC_SECRET` turns the API on; `BESPOKE_JOB_BINDINGS` supplies
+/// a JSON array of bindings. Binding membership gates tenants in the jobs API,
+/// so a deployment cannot accidentally expose a dispatch route with no
+/// usable backend behind it.
+fn job_configuration_from_environment(
+    environ: &BTreeMap<String, String>,
+) -> anyhow::Result<Option<crate::jobs::HostedJobConfiguration>> {
+    use crate::jobs::adapters::{
+        GcpBatchHostedAdapter, GcpBatchJobClient, KubernetesHostedJobAdapter, KubernetesJobClient,
+        RegionCandidate,
+    };
+    use crate::jobs::{ConfiguredJobBinding, HostedJobAdapter, HostedJobConfiguration, JobBinding};
+
+    let Some(secret) = environ
+        .get("SANDBOX_JOB_HMAC_SECRET")
+        .filter(|value| !value.trim().is_empty())
+    else {
         return Ok(None);
     };
-    let secret = secret.into_bytes();
     if secret.len() < 32 {
         anyhow::bail!("SANDBOX_JOB_HMAC_SECRET must be at least 32 bytes");
     }
-    Ok(Some(secret))
+    let raw = environ
+        .get("BESPOKE_JOB_BINDINGS")
+        .map(String::as_str)
+        .unwrap_or("");
+    if raw.trim().is_empty() {
+        eprintln!("BESPOKE_JOB_BINDINGS is not set; hosted jobs API is disabled");
+        return Ok(None);
+    }
+    let configured: Vec<JobBindingConfig> = serde_json::from_str(raw)
+        .map_err(|error| anyhow::anyhow!("Invalid BESPOKE_JOB_BINDINGS: {error}"))?;
+    let needs_kubernetes = configured.iter().any(|item| item.backend == "kubernetes");
+    let needs_gcp = configured.iter().any(|item| item.backend == "gcp_batch");
+    let kubernetes = if needs_kubernetes {
+        Some(
+            KubernetesJobClient::from_map(environ)
+                .map_err(anyhow::Error::msg)?
+                .client_factory(),
+        )
+    } else {
+        None
+    };
+    let gcp = if needs_gcp {
+        Some(GcpBatchJobClient::from_map(environ).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+
+    let mut bindings = Vec::new();
+    let mut submit_bindings = BTreeMap::new();
+    for item in configured {
+        let backend = item.backend.clone();
+        if backend != "kubernetes" && backend != "gcp_batch" {
+            anyhow::bail!(
+                "hosted jobs backend '{backend}' is not wired; use kubernetes or gcp_batch"
+            );
+        }
+        let binding = JobBinding {
+            id: item.id,
+            version: item.version,
+            backend,
+            account: item.account,
+            project: item.project,
+            region: item.region,
+            cluster: item.cluster,
+            namespace: item.namespace,
+            target: item.target,
+        };
+        let context = item.context.clone();
+        let regions: Vec<RegionCandidate> = item
+            .regions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|candidate| RegionCandidate {
+                region: candidate.region,
+                network: candidate.network,
+                subnetwork: candidate.subnetwork,
+            })
+            .collect();
+        let quota = item.region_quota;
+        let kubernetes_factory = kubernetes.clone();
+        let gcp_client = gcp.clone();
+        let owned = binding.clone();
+        let configured = ConfiguredJobBinding::new(binding, item.organizations, move || {
+            let adapter: Box<dyn HostedJobAdapter> = match owned.backend.as_str() {
+                "kubernetes" => {
+                    let factory = kubernetes_factory
+                        .as_ref()
+                        .ok_or_else(|| "Kubernetes client is not configured".to_string())?;
+                    Box::new(KubernetesHostedJobAdapter::new(
+                        owned.clone(),
+                        Arc::clone(factory),
+                        context.clone(),
+                    )?)
+                }
+                "gcp_batch" => {
+                    let client = gcp_client
+                        .as_ref()
+                        .ok_or_else(|| "Cloud Batch client is not configured".to_string())?;
+                    Box::new(GcpBatchHostedAdapter::with_options(
+                        owned.clone(),
+                        client.client_factory(),
+                        regions.clone(),
+                        quota.clone(),
+                        Some(client.quota_factory()),
+                        Some(client.cancel_factory()),
+                        Some(client.logging_factory()),
+                    )?)
+                }
+                other => return Err(format!("hosted jobs backend '{other}' is not wired")),
+            };
+            Ok(adapter)
+        })
+        .map_err(anyhow::Error::msg)?;
+        submit_bindings.insert(configured.binding.id.clone(), configured.binding.version);
+        bindings.push(configured);
+    }
+    let configuration = HostedJobConfiguration {
+        bindings,
+        submit_bindings,
+        hmac_secret: secret.as_bytes().to_vec(),
+        // Tenant membership and binding versions are enforced by the jobs API.
+        admit: Arc::new(|_, _, _| true),
+        job_lifetime: None,
+        expose_provider_resource_id: false,
+    };
+    configuration.validate().map_err(anyhow::Error::msg)?;
+    Ok(Some(configuration))
 }
 
 /// Compose the jobs API on whichever repository the deployment chose.
 fn jobs_router(
     repository: Arc<dyn crate::jobs::JobRepository>,
     authority: Arc<dyn AuthorityStore>,
-    hmac_secret: Vec<u8>,
+    configuration: crate::jobs::HostedJobConfiguration,
 ) -> anyhow::Result<axum::Router> {
-    use crate::jobs::{HostedJobConfiguration, create_app as jobs_app};
+    use crate::jobs::create_app as jobs_app;
 
-    let configuration = HostedJobConfiguration {
-        bindings: Vec::new(),
-        submit_bindings: BTreeMap::new(),
-        hmac_secret,
-        admit: Arc::new(|_, _, _| false),
-        job_lifetime: None,
-        expose_provider_resource_id: false,
-    };
     let (router, _service) = jobs_app(authority, repository, configuration)
         .map_err(|message| anyhow::anyhow!(message))?;
     Ok(router)
@@ -482,5 +642,86 @@ mod tests {
             Some(&String::new())
         );
         assert_eq!(settings.len(), PROVIDER_ENVIRONMENT.len());
+    }
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    fn job_environment(bindings: &str) -> BTreeMap<String, String> {
+        environ(&[
+            ("SANDBOX_JOB_HMAC_SECRET", SECRET),
+            ("BESPOKE_JOB_BINDINGS", bindings),
+            ("KUBERNETES_API_URL", "https://cluster.example"),
+            ("KUBERNETES_TOKEN", "token"),
+        ])
+    }
+
+    #[test]
+    fn job_configuration_builds_kubernetes_bindings() {
+        let bindings = r#"[{
+            "id": "cluster-a",
+            "version": 2,
+            "backend": "kubernetes",
+            "account": "team",
+            "namespace": "team-ns",
+            "organizations": ["org_1"]
+        }]"#;
+        let configuration = job_configuration_from_environment(&job_environment(bindings))
+            .expect("configuration")
+            .expect("jobs enabled");
+        assert_eq!(configuration.bindings.len(), 1);
+        assert_eq!(configuration.bindings[0].binding.id, "cluster-a");
+        assert_eq!(configuration.bindings[0].binding.version, 2);
+        assert_eq!(
+            configuration.bindings[0].binding.namespace.as_deref(),
+            Some("team-ns")
+        );
+        assert_eq!(configuration.submit_bindings.get("cluster-a"), Some(&2));
+        assert!(configuration.validate().is_ok());
+    }
+
+    #[test]
+    fn job_configuration_fails_closed_on_bad_input() {
+        assert!(
+            job_configuration_from_environment(&BTreeMap::new())
+                .expect("no jobs")
+                .is_none()
+        );
+        let short = environ(&[("SANDBOX_JOB_HMAC_SECRET", "short")]);
+        assert!(job_configuration_from_environment(&short).is_err());
+        let unsupported =
+            job_environment(r#"[{"id":"b","version":1,"backend":"unknown","account":"a"}]"#);
+        assert!(job_configuration_from_environment(&unsupported).is_err());
+    }
+
+    #[test]
+    fn job_configuration_builds_gcp_batch_bindings() {
+        let bindings = r#"[{
+            "id": "batch-a",
+            "version": 3,
+            "backend": "gcp_batch",
+            "account": "team",
+            "project": "my-project",
+            "region": "us-central1",
+            "organizations": ["org_1"],
+            "regions": [
+                {"region": "us-central1"},
+                {"region": "us-east1", "network": "projects/p/global/networks/default"}
+            ],
+            "region_quota": {"CPUS": 16}
+        }]"#;
+        let mut environment = job_environment(bindings);
+        environment.insert("GOOGLE_OAUTH_ACCESS_TOKEN".into(), "token".into());
+        let configuration = job_configuration_from_environment(&environment)
+            .expect("configuration")
+            .expect("jobs enabled");
+        assert_eq!(configuration.bindings.len(), 1);
+        assert_eq!(
+            configuration.bindings[0].binding.project.as_deref(),
+            Some("my-project")
+        );
+        assert_eq!(configuration.submit_bindings.get("batch-a"), Some(&3));
+        // The adapter factory must be usable, not merely present.
+        assert!((configuration.bindings[0].adapter_factory)().is_ok());
+        assert!(configuration.validate().is_ok());
     }
 }

@@ -7,10 +7,14 @@ use sandbox::exceptions::SandboxError;
 use sandbox::types::{JobSpec, JobStatus};
 
 pub mod gcp_batch;
+pub mod gcp_batch_client;
 pub mod kubernetes;
+pub mod kubernetes_client;
 
 pub use gcp_batch::{GcpBatchHostedAdapter, RegionCandidate};
+pub use gcp_batch_client::GcpBatchJobClient;
 pub use kubernetes::KubernetesHostedJobAdapter;
+pub use kubernetes_client::KubernetesJobClient;
 
 /// The native job client operations a hosted adapter may use.
 #[async_trait]
